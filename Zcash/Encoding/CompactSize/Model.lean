@@ -67,4 +67,62 @@ def u64ToLeBytes (n : UInt64) : List UInt8 := leBytes 8 n.toNat
 def tryFromUnsigned (w : Nat) (n : UInt64) : Option (Fin (2^w)) :=
   if h : n.toNat < 2^w then some ⟨n.toNat, h⟩ else none
 
+/-! ## The five functions
+
+`u64::from(x)` is `x.toUInt64`. The casts `n as u8`, `n as u16` and `n as u32` are `n.toUInt8`,
+`n.toUInt16` and `n.toUInt32`, which keep the low bits as the casts do. -/
+
+/-- `MAX_COMPACT_SIZE`, `src/lib.rs:29`. -/
+def MAX_COMPACT_SIZE : UInt32 := 0x02000000
+
+/-- `CompactSize::read_unbounded`, `src/lib.rs:66-104`. -/
+def readUnbounded : Read UInt64 := do
+  let flagBytes ← readExact 1
+  let flag := flagBytes[0]
+  if flag < 253 then
+    pure flag.toUInt64
+  else if flag == 253 then
+    let bytes ← readExact 2
+    let n := u16FromLeBytes bytes
+    if n < 253 then throw .invalidInput else pure n.toUInt64
+  else if flag == 254 then
+    let bytes ← readExact 4
+    let n := u32FromLeBytes bytes
+    if n < 0x10000 then throw .invalidInput else pure n.toUInt64
+  else
+    let bytes ← readExact 8
+    let n := u64FromLeBytes bytes
+    if n < 0x100000000 then throw .invalidInput else pure n
+
+/-- `CompactSize::read`, `src/lib.rs:49-57`. -/
+def read : Read UInt64 := do
+  let s ← readUnbounded
+  if s > MAX_COMPACT_SIZE.toUInt64 then throw .invalidInput else pure s
+
+/-- `CompactSize::read_t`, `src/lib.rs:108-116`. `tryFrom` is `<T>::try_from`. -/
+def readT {T : Type} (tryFrom : UInt64 → Option T) : Read T := do
+  let n ← read
+  match tryFrom n with
+  | some t => pure t
+  | none => throw .invalidInput
+
+/-- `CompactSize::write_unbounded`, `src/lib.rs:138-154`. -/
+def writeUnbounded (value : UInt64) : Write Unit :=
+  if value < 253 then
+    writeAll [value.toUInt8]
+  else if value ≤ 0xFFFF then do
+    writeAll [253]
+    writeAll (u16ToLeBytes value.toUInt16)
+  else if value ≤ 0xFFFFFFFF then do
+    writeAll [254]
+    writeAll (u32ToLeBytes value.toUInt32)
+  else do
+    writeAll [255]
+    writeAll (u64ToLeBytes value)
+
+/-- `CompactSize::write`, `src/lib.rs:123-131`. `size` is the Rust's `size as u64`, which loses
+nothing when `usize` has at most 64 bits. -/
+def write (size : UInt64) : Write Unit :=
+  if size > MAX_COMPACT_SIZE.toUInt64 then throw .invalidInput else writeUnbounded size
+
 end Zcash.Encoding.CompactSize.Model
