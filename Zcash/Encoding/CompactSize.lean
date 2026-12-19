@@ -235,5 +235,53 @@ theorem decode?_encode_append (n : Fin (2^64)) (rest : List UInt8) :
     decode? (encode n ++ rest) = some (n, rest) :=
   decode?_eq_some_iff.mpr rfl
 
+/-- The largest value that `zcash_encoding` 0.5.1's `CompactSize::read` and `write` accept.
+
+Not stated in the specification, which sets no limit. -/
+def MAX_COMPACT_SIZE : Nat := 0x02000000
+
+/-- Reads the CompactSize at the front of `bs`, like `decode?`, but rejects a value above
+`MAX_COMPACT_SIZE`. -/
+def decodeBounded? (bs : List UInt8) : Option (Fin (MAX_COMPACT_SIZE + 1) × List UInt8) :=
+  match decode? bs with
+  | some (n, rest) =>
+    if h : n.val ≤ MAX_COMPACT_SIZE then some (⟨n.val, by omega⟩, rest) else none
+  | none => none
+
+example : decodeBounded? [0xFE, 0, 0, 0, 2] = some (0x02000000, []) := by decide
+example : decode? [0xFE, 1, 0, 0, 2] = some (0x02000001, []) := by decide
+example : decodeBounded? [0xFE, 1, 0, 0, 2] = none := by decide
+
+/-- The CompactSize bytes for `n`, like `encode`, but gives `none` for a value above
+`MAX_COMPACT_SIZE`. -/
+def encodeBounded? (n : Nat) : Option (List UInt8) :=
+  if h : n ≤ MAX_COMPACT_SIZE then some (encode ⟨n, by simp only [MAX_COMPACT_SIZE] at h; omega⟩)
+  else none
+
+example : encodeBounded? 0x02000000 = some [0xFE, 0, 0, 0, 2] := by decide
+example : encodeBounded? 0x02000001 = none := by decide
+
+/-- `encodeBounded?` writes what `encode` writes, for a value within `MAX_COMPACT_SIZE`. -/
+theorem encodeBounded?_eq_some (n : Fin (MAX_COMPACT_SIZE + 1)) :
+    encodeBounded? n.val = some (encode (n.castLE (by decide))) := by
+  have hle : n.val ≤ MAX_COMPACT_SIZE := by omega
+  simp [encodeBounded?, hle, Fin.castLE]
+
+/-- `decodeBounded? bs` gives `some (n, rest)` exactly when `bs` is `encode n` followed by `rest`,
+for `n` within `MAX_COMPACT_SIZE`. -/
+theorem decodeBounded?_eq_some_iff {bs rest : List UInt8} {n : Fin (MAX_COMPACT_SIZE + 1)} :
+    decodeBounded? bs = some (n, rest) ↔ bs = encode (n.castLE (by decide)) ++ rest := by
+  have hle : n.val ≤ MAX_COMPACT_SIZE := by omega
+  -- `decode?` reads the same value, and that value is within the limit.
+  rw [← decode?_eq_some_iff]
+  unfold decodeBounded?
+  cases decode? bs with
+  | none => simp
+  | some read =>
+    obtain ⟨value, after⟩ := read
+    by_cases hvalue : value.val ≤ MAX_COMPACT_SIZE
+    · simp [hvalue, Fin.ext_iff]
+    · simp [hvalue, Fin.ext_iff]; omega
+
 
 end Zcash.Encoding.CompactSize
