@@ -2,3 +2,4 @@
 .scratch/
 /kani/*/target/
 /kani/*/logs/
+/rust/*/target/
