@@ -76,4 +76,164 @@ theorem I2LEOSP_LEOS2IP {m : Nat} (S : Vector UInt8 m) :
     simp only [I2LEOSP, LEOS2IP, Vector.getElem_toList, Vector.getElem_ofFn]
     rw [digit S.toList i h2, Vector.getElem_toList, UInt8.ofNat_toNat]
 
+/-- The bytes ZIP 204's CompactSize table gives for `n`. Its `uint16`, `uint32` and `uint64` are
+read as `I2LEOSP`, since ZIP 204 says: "All multi-byte integer types are encoded in little-endian
+byte order unless otherwise specified." -/
+def encode (n : Fin (2^64)) : List UInt8 :=
+  if h : n.val ≤ 252 then                     (I2LEOSP  8 ⟨n, by omega⟩).toList
+  else if h : n.val ≤ 0xFFFF then     0xFD :: (I2LEOSP 16 ⟨n, by omega⟩).toList
+  else if h : n.val ≤ 0xFFFFFFFF then 0xFE :: (I2LEOSP 32 ⟨n, by omega⟩).toList
+  else                                0xFF :: (I2LEOSP 64 n).toList
+
+example : encode 252 = [252] := by decide
+example : encode 300 = [0xFD, 44, 1] := by decide
+example : encode 1344 = [0xFD, 0x40, 0x05] := by decide
+example : encode 0x10000 = [0xFE, 0, 0, 1, 0] := by decide
+example : encode 0x100000000 = [0xFF, 0, 0, 0, 0, 1, 0, 0, 0] := by decide
+
+/-- Gives `some (n, rest)` when `bs` is the `ℓ/8` bytes of a value `n` of at least `lo`
+(`n` is `LEOS2IP_ℓ` of them) followed by the bytes `rest`. Otherwise gives `none`.
+
+Not stated in the specification. -/
+def decodeUInt? (ℓ lo : Nat) (hℓ : ℓ ≤ 64) (bs : List UInt8) : Option (Fin (2^64) × List UInt8) :=
+  if h : ℓ / 8 ≤ bs.length then
+    let n := LEOS2IP (⟨(bs.take (ℓ / 8)).toArray, by simp; omega⟩ : Vector UInt8 (ℓ / 8))
+    if lo ≤ n.val then
+      some (n.castLE (Nat.pow_le_pow_right (by decide) (by omega)), bs.drop (ℓ / 8))
+    else none
+  else none
+
+/-- At the widths 16, 32 and 64, `decodeUInt?` gives `some (n, rest)` exactly when `n` is below
+`2^ℓ` and at least `lo`, and `bs` is `I2LEOSP ℓ n` followed by `rest`. -/
+theorem decodeUInt?_eq_some_iff {ℓ lo : Nat} {hℓ : ℓ ≤ 64} (hw : ℓ = 16 ∨ ℓ = 32 ∨ ℓ = 64)
+    {bs rest : List UInt8} {n : Fin (2^64)} :
+    decodeUInt? ℓ lo hℓ bs = some (n, rest) ↔
+      ∃ h : n.val < 2^ℓ, lo ≤ n.val ∧ bs = (I2LEOSP ℓ ⟨n.val, h⟩).toList ++ rest := by
+  constructor
+  · intro h
+    simp only [decodeUInt?] at h
+    split at h
+    · rename_i hlen
+      -- The first `ℓ/8` bytes of `bs` are the bytes `I2LEOSP` writes for the number they hold.
+      have key := I2LEOSP_LEOS2IP
+        (⟨(bs.take (ℓ / 8)).toArray, by simp; omega⟩ : Vector UInt8 (ℓ / 8))
+      split at h
+      · rename_i hlo
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        -- So `bs`, its first `ℓ/8` bytes followed by the others, is those bytes then `rest`.
+        rcases hw with rfl | rfl | rfl
+        all_goals
+          exact ⟨(LEOS2IP _).isLt, hlo,
+            (List.take_append_drop _ bs).symm.trans (congrArg (· ++ _) key.symm)⟩
+      · simp at h
+    · simp at h
+  · rintro ⟨h, hlo, rfl⟩
+    -- `I2LEOSP` writes `ℓ/8` bytes, so `decodeUInt?` takes exactly them and leaves `rest`.
+    have hl : (I2LEOSP ℓ ⟨n.val, h⟩).toList.length = ℓ / 8 := by
+      rcases hw with rfl | rfl | rfl <;> simp
+    simp only [decodeUInt?, List.take_left' hl, List.drop_left' hl]
+    -- Reading those bytes back gives `n`.
+    have hv : (LEOS2IP (⟨(I2LEOSP ℓ ⟨n.val, h⟩).toList.toArray, by simpa using hl⟩ :
+        Vector UInt8 (ℓ / 8))).val = n.val := LEOS2IP_I2LEOSP ℓ ⟨n.val, h⟩
+    simp [hl, hv, hlo, Fin.ext_iff]
+
+/-- Reads the CompactSize at the front of the bytes `bs`.
+
+Gives `some (n, rest)` when `bs` is a row of ZIP 204's table holding `n`, with `n` at least that
+row's first value, followed by the bytes `rest`. Otherwise gives `none`.
+
+The rows' first values are the specification's shortest-form rule. Not stated in the
+specification: that bytes cut short give `none`.
+
+Protocol Spec §7.6: "Like other serialized fields of type compactSize, the solutionSize field
+MUST be encoded with the minimum number of bytes …, and other encodings MUST be rejected." -/
+def decode? : List UInt8 → Option (Fin (2^64) × List UInt8)
+  | [] => none
+  | b :: rest =>
+    if b ≤ 252 then some (⟨b.toNat, by have := b.toNat_lt; omega⟩, rest)
+    else if b = 0xFD then decodeUInt? 16 253 (by decide) rest
+    else if b = 0xFE then decodeUInt? 32 0x10000 (by decide) rest
+    else decodeUInt? 64 0x100000000 (by decide) rest
+
+example : decode? [0xFD, 44, 1, 9] = some (300, [9]) := by decide
+example : decode? [0xFD, 44] = none := by decide
+example : decode? [0xFD, 5, 0] = none := by decide
+example : decode? [] = none := by decide
+example : decode? [0xFE, 0, 0, 1, 0] = some (0x10000, []) := by decide
+example : decode? [0xFE, 5, 0, 0, 0] = none := by decide
+example : decode? [0xFF, 0, 0, 0, 0, 1, 0, 0, 0] = some (0x100000000, []) := by decide
+example : decode? [0xFF, 5, 0, 0, 0, 0, 0, 0, 0] = none := by decide
+example : decode? [0xFD, 0x40, 0x05] = some (1344, []) := by decide
+example : decode? [0xFE, 0x40, 0x05, 0, 0] = none := by decide
+example : decode? [0xFF, 0x40, 0x05, 0, 0, 0, 0, 0, 0] = none := by decide
+
+/-- **Round trip.** `decode? bs` gives `some (n, rest)` exactly when `bs` is `encode n` followed
+by `rest`. So `decode?` accepts every encoding `encode` writes and no other bytes. -/
+theorem decode?_eq_some_iff {bs rest : List UInt8} {n : Fin (2^64)} :
+    decode? bs = some (n, rest) ↔ bs = encode n ++ rest := by
+  -- The one byte `I2LEOSP` writes for a number below 256 is that number.
+  have one (m : Fin (2^8)) : (I2LEOSP 8 m).toList = [UInt8.ofNat m.val] := by
+    rw [I2LEOSP, Vector.toList_ofFn]
+    show List.ofFn (n := 1) _ = _
+    simp [List.ofFn_succ, ← UInt8.toNat_inj]
+  constructor
+  -- `decode?` accepted `bs`: each row of `decode?` puts `n` in the same row of `encode`.
+  · intro h
+    match bs with
+    | [] => simp [decode?] at h
+    | b :: t =>
+      simp only [decode?] at h
+      split at h
+      · rename_i hb
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        have hb' : b.toNat ≤ 252 := UInt8.le_iff_toNat_le.mp hb
+        simp [encode, hb', one]
+      · split at h
+        · rename_i hb
+          obtain ⟨hn, hlo, rfl⟩ := (decodeUInt?_eq_some_iff (by decide)).mp h
+          simp [encode, show ¬ n.val ≤ 252 by omega, show n.val ≤ 0xFFFF by omega, hb]
+        · split at h
+          · rename_i hb
+            obtain ⟨hn, hlo, rfl⟩ := (decodeUInt?_eq_some_iff (by decide)).mp h
+            simp [encode, show ¬ n.val ≤ 252 by omega, show ¬ n.val ≤ 0xFFFF by omega,
+              show n.val ≤ 0xFFFFFFFF by omega, hb]
+          · rename_i hb1 hb2 hb3
+            obtain ⟨hn, hlo, rfl⟩ := (decodeUInt?_eq_some_iff (by decide)).mp h
+            -- A first byte that is not below 253, not 253 and not 254 is 255.
+            have hb : b = 0xFF := by
+              have := b.toNat_lt
+              rw [UInt8.le_iff_toNat_le] at hb1
+              rw [← UInt8.toNat_inj] at hb2 hb3 ⊢
+              simp only [UInt8.toNat_ofNat] at *
+              omega
+            simp [encode, show ¬ n.val ≤ 252 by omega, show ¬ n.val ≤ 0xFFFF by omega,
+              show ¬ n.val ≤ 0xFFFFFFFF by omega, hb]
+  -- `bs` is `encode n ++ rest`: each row of `encode` is read by the same row of `decode?`.
+  · rintro rfl
+    unfold encode
+    split
+    · rename_i h
+      have h1 : (UInt8.ofNat n.val).toNat = n.val := by
+        rw [UInt8.toNat_ofNat']; omega
+      have h2 : UInt8.ofNat n.val ≤ 252 := UInt8.le_iff_toNat_le.mpr (by rw [h1]; exact h)
+      simp [one, decode?, h2, h1]
+    · split
+      · rw [List.cons_append, decode?, ite_eq_right (by decide), ite_eq_left rfl]
+        exact (decodeUInt?_eq_some_iff (ℓ := 16) (by decide)).mpr ⟨by omega, by omega, rfl⟩
+      · split
+        · rw [List.cons_append, decode?, ite_eq_right (by decide), ite_eq_right (by decide),
+            ite_eq_left rfl]
+          exact (decodeUInt?_eq_some_iff (ℓ := 32) (by decide)).mpr ⟨by omega, by omega, rfl⟩
+        · rw [List.cons_append, decode?, ite_eq_right (by decide), ite_eq_right (by decide),
+            ite_eq_right (by decide)]
+          exact (decodeUInt?_eq_some_iff (ℓ := 64) (by decide)).mpr ⟨n.isLt, by omega, rfl⟩
+
+/-- `decode?` reads back the number `encode` writes, and leaves the bytes after it. -/
+theorem decode?_encode_append (n : Fin (2^64)) (rest : List UInt8) :
+    decode? (encode n ++ rest) = some (n, rest) :=
+  decode?_eq_some_iff.mpr rfl
+
+
 end Zcash.Encoding.CompactSize
