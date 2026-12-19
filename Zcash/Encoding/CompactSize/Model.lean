@@ -125,4 +125,109 @@ nothing when `usize` has at most 64 bits. -/
 def write (size : UInt64) : Write Unit :=
   if size > MAX_COMPACT_SIZE.toUInt64 then throw .invalidInput else writeUnbounded size
 
+/-! ## How the stand-ins run -/
+
+/-- Running one step and then the next: the second runs on what the first left, and a failure
+of the first is the failure of both. -/
+theorem run_bind {α β : Type} (x : Read α) (f : α → Read β) (s : List UInt8) :
+    (x >>= f) s = match x s with
+      | .ok (a, s') => f a s'
+      | .error e => .error e := by
+  show (x s >>= fun p => f p.1 p.2) = _
+  cases x s <;> rfl
+
+/-- `pure a` gives `a` and leaves the bytes alone. -/
+theorem run_pure {α : Type} (a : α) (s : List UInt8) : (pure a : Read α) s = .ok (a, s) := rfl
+
+/-- `throw e` fails with `e`. -/
+theorem run_throw {α : Type} (e : Error) (s : List UInt8) : (throw e : Read α) s = .error e := rfl
+
+/-- Running an `if` runs the branch it picks. -/
+theorem run_ite {α : Type} (c : Prop) [Decidable c] (x y : Read α) (s : List UInt8) :
+    (if c then x else y) s = if c then x s else y s := by
+  split <;> rfl
+
+/-- `writeAll` appends its bytes. -/
+theorem run_writeAll (buf out : List UInt8) : writeAll buf out = .ok ((), out ++ buf) := rfl
+
+/-- With at least `k` bytes left, `readExact k` gives the first `k` and leaves the others. -/
+theorem readExact_ok {k : Nat} {bs : List UInt8} (h : k ≤ bs.length) :
+    readExact k bs = .ok (⟨(bs.take k).toArray, by simp; omega⟩, bs.drop k) := by
+  simp [readExact, h]
+
+/-- With fewer than `k` bytes left, `readExact k` fails. -/
+theorem readExact_error {k : Nat} {bs : List UInt8} (h : ¬ k ≤ bs.length) :
+    readExact k bs = .error .unexpectedEof := by
+  simp [readExact, h]
+
+/-! ## The stand-ins against `LEOS2IP` and `I2LEOSP` -/
+
+/-- `leNat` is the number `LEOS2IP` reads. -/
+theorem leNat_toList {m : Nat} (S : Vector UInt8 m) : leNat S.toList = (LEOS2IP S).val := by
+  have foldr (l : List UInt8) : leNat l = l.foldr (fun b acc => b.toNat + 256 * acc) 0 := by
+    induction l with
+    | nil => rfl
+    | cons b t ih => simp [leNat, ih]
+  simp [LEOS2IP, foldr]
+
+/-- `k` bytes hold a number below `256^k`. -/
+theorem leNat_lt (l : List UInt8) : leNat l < 256 ^ l.length := by
+  induction l with
+  | nil => simp [leNat]
+  | cons b t ih =>
+    have hb : b.toNat < 256 := b.toNat_lt
+    simp only [leNat, List.length_cons, Nat.pow_succ]
+    omega
+
+/-- Two bytes fit in a `u16`, so `u16FromLeBytes` loses nothing. -/
+theorem u16FromLeBytes_toNat (bytes : Vector UInt8 2) :
+    (u16FromLeBytes bytes).toNat = leNat bytes.toList := by
+  have := leNat_lt bytes.toList
+  rw [u16FromLeBytes, UInt16.toNat_ofNat']
+  simp only [Vector.length_toList] at this
+  omega
+
+/-- Four bytes fit in a `u32`, so `u32FromLeBytes` loses nothing. -/
+theorem u32FromLeBytes_toNat (bytes : Vector UInt8 4) :
+    (u32FromLeBytes bytes).toNat = leNat bytes.toList := by
+  have := leNat_lt bytes.toList
+  rw [u32FromLeBytes, UInt32.toNat_ofNat']
+  simp only [Vector.length_toList] at this
+  omega
+
+/-- Eight bytes fit in a `u64`, so `u64FromLeBytes` loses nothing. -/
+theorem u64FromLeBytes_toNat (bytes : Vector UInt8 8) :
+    (u64FromLeBytes bytes).toNat = leNat bytes.toList := by
+  have := leNat_lt bytes.toList
+  rw [u64FromLeBytes, UInt64.toNat_ofNat']
+  simp only [Vector.length_toList] at this
+  omega
+
+/-- `leBytes` writes the bytes `I2LEOSP` writes. -/
+theorem leBytes_I2LEOSP (ℓ : Nat) (n : Fin (2^ℓ)) :
+    leBytes ((ℓ + 7) / 8) n.val = (I2LEOSP ℓ n).toList := by
+  have ofFn (k m : Nat) :
+      leBytes k m = List.ofFn (fun i : Fin k => UInt8.ofNat (m / 256 ^ i.val % 256)) := by
+    induction k generalizing m with
+    | zero => simp [leBytes]
+    | succ k ih => simp [leBytes, ih, List.ofFn_succ, Nat.pow_succ', Nat.div_div_eq_div_mul]
+  rw [ofFn, I2LEOSP, Vector.toList_ofFn]
+
+/-- What `decodeUInt?` returns, with the value as a natural number written with `leNat`. -/
+theorem decodeUInt?_val (ℓ lo : Nat) (hℓ : ℓ ≤ 64) (bs : List UInt8) :
+    (decodeUInt? ℓ lo hℓ bs).map (fun p => (p.1.val, p.2)) =
+      if ℓ / 8 ≤ bs.length ∧ lo ≤ leNat (bs.take (ℓ / 8)) then
+        some (leNat (bs.take (ℓ / 8)), bs.drop (ℓ / 8))
+      else none := by
+  unfold decodeUInt?
+  split
+  · rename_i h
+    have key : (LEOS2IP (⟨(bs.take (ℓ / 8)).toArray, by simp; omega⟩ : Vector UInt8 (ℓ / 8))).val
+        = leNat (bs.take (ℓ / 8)) := by
+      rw [← leNat_toList]; simp
+    simp only [h, true_and, key]
+    split <;> simp [key]
+  · rename_i h
+    simp [h]
+
 end Zcash.Encoding.CompactSize.Model
