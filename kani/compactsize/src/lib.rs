@@ -1,6 +1,9 @@
 //! Kani checks of the five CompactSize functions of `zcash_encoding` 0.5.1 against ZIP 204's
 //! table. Each check is the statement Lean proves of the model in
 //! `Zcash.Encoding.CompactSize.Model`.
+//!
+//! To review: `encode`, the three checks, and the first table. The controls after it only show
+//! that each claim in the checks can fail.
 #![cfg(kani)]
 
 use corez::io;
@@ -175,4 +178,71 @@ checks! {
     read_t_usize_accepts_every_encoding   = accepts_every_encoding(read_t_usize, LIMIT);
     write_unbounded_writes_the_encoding   = writes_the_encoding(write_unbounded, u64::MAX);
     write_writes_the_encoding             = writes_the_encoding(write, LIMIT);
+}
+
+// Controls. Each must FAIL, one for each claim in the checks: a wrong `max`, or a wrong function.
+
+/// Accepts 252 written in three bytes.
+fn reads_a_long_form(r: &mut &[u8]) -> io::Result<u64> {
+    if r.starts_with(&[0xFD, 0xFC, 0x00]) {
+        *r = &r[3..];
+        return Ok(252);
+    }
+    CompactSize::read_unbounded(r)
+}
+
+/// Reads the encoding of 253 as 254.
+fn reads_a_wrong_value(r: &mut &[u8]) -> io::Result<u64> {
+    if r.starts_with(&[0xFD, 0xFD, 0x00]) {
+        *r = &r[3..];
+        return Ok(254);
+    }
+    CompactSize::read_unbounded(r)
+}
+
+/// Consumes one byte more than the encoding of 5.
+fn reads_too_much(r: &mut &[u8]) -> io::Result<u64> {
+    if r.starts_with(&[0x05]) && r.len() > 1 {
+        *r = &r[2..];
+        return Ok(5);
+    }
+    CompactSize::read_unbounded(r)
+}
+
+/// Writes 252 in three bytes.
+fn writes_a_long_form(w: &mut &mut [u8], n: u64) -> io::Result<()> {
+    if n == 252 {
+        return io::Write::write_all(w, &[0xFD, 0xFC, 0x00]);
+    }
+    CompactSize::write_unbounded(w, n)
+}
+
+/// Writes 253 with a wrong second byte.
+fn writes_wrong_bytes(w: &mut &mut [u8], n: u64) -> io::Result<()> {
+    if n == 253 {
+        return io::Write::write_all(w, &[0xFD, 0xFE, 0x00]);
+    }
+    CompactSize::write_unbounded(w, n)
+}
+
+/// Writes a byte before refusing a value above the limit.
+fn writes_before_refusing(w: &mut &mut [u8], n: u64) -> io::Result<()> {
+    if n > LIMIT {
+        io::Write::write_all(w, &[0xFF])?;
+    }
+    CompactSize::write(w, n as usize)
+}
+
+checks! {
+    control_value_above_max_is_read  = accepts_only_encodings(read_unbounded, LIMIT);
+    control_long_form_is_read        = accepts_only_encodings(reads_a_long_form, u64::MAX);
+    control_wrong_value_is_read      = accepts_only_encodings(reads_a_wrong_value, u64::MAX);
+    control_value_is_not_read_back   = accepts_every_encoding(read, u64::MAX);
+    control_too_much_is_read         = accepts_every_encoding(reads_too_much, u64::MAX);
+    control_value_is_not_rejected    = accepts_every_encoding(read_unbounded, LIMIT);
+    control_value_is_not_written     = writes_the_encoding(write, u64::MAX);
+    control_long_form_is_written     = writes_the_encoding(writes_a_long_form, u64::MAX);
+    control_wrong_bytes_are_written  = writes_the_encoding(writes_wrong_bytes, u64::MAX);
+    control_value_is_not_refused     = writes_the_encoding(write_unbounded, LIMIT);
+    control_written_before_refusing  = writes_the_encoding(writes_before_refusing, LIMIT);
 }
