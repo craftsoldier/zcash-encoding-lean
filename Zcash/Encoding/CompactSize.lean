@@ -283,5 +283,66 @@ theorem decodeBounded?_eq_some_iff {bs rest : List UInt8} {n : Fin (MAX_COMPACT_
     · simp [hvalue, Fin.ext_iff]
     · simp [hvalue, Fin.ext_iff]; omega
 
+/-- Reads the CompactSize at the front of `bs`, like `decodeBounded?`, but rejects a value that
+does not fit in `w` bits.
+
+Not stated in the specification. It is what `zcash_encoding` 0.5.1's `CompactSize::read_t` does
+for an unsigned target type of `w` bits. -/
+def decodeBoundedAs? (w : Nat) (bs : List UInt8) : Option (Fin (2^w) × List UInt8) :=
+  match decodeBounded? bs with
+  | some (n, rest) => if h : n.val < 2^w then some (⟨n.val, h⟩, rest) else none
+  | none => none
+
+example : decodeBoundedAs? 32 [0xFD, 0x40, 0x05, 9] = some (1344, [9]) := by decide
+example : decodeBoundedAs? 8 [0xFD, 0xFF, 0x00] = some (255, []) := by decide
+example : decodeBoundedAs? 8 [0xFD, 0x00, 0x01] = none := by decide
+example : decodeBoundedAs? 25 [0xFE, 0, 0, 0, 2] = none := by decide
+example : decodeBoundedAs? 26 [0xFE, 0, 0, 0, 2] = some (0x02000000, []) := by decide
+example : decodeBoundedAs? 26 [0xFE, 1, 0, 0, 2] = none := by decide
+example : decodeBoundedAs? 32 [0xFD, 0xFC, 0x00] = none := by decide
+
+/-- `decodeBoundedAs? w` gives `some (n, rest)` exactly when `n` is within `MAX_COMPACT_SIZE` and
+`bs` is `encode n` followed by `rest`. -/
+theorem decodeBoundedAs?_eq_some_iff {w : Nat} {bs rest : List UInt8} {n : Fin (2^w)} :
+    decodeBoundedAs? w bs = some (n, rest) ↔
+      ∃ h : n.val ≤ MAX_COMPACT_SIZE,
+        bs = encode ⟨n.val, by simp only [MAX_COMPACT_SIZE] at h; omega⟩ ++ rest := by
+  -- Within the limit, `bs` is `encode n ++ rest` exactly when `decodeBounded?` reads `n`.
+  have bounded (h : n.val ≤ MAX_COMPACT_SIZE) :
+      bs = encode ⟨n.val, by simp only [MAX_COMPACT_SIZE] at h; omega⟩ ++ rest ↔
+        decodeBounded? bs = some (⟨n.val, by omega⟩, rest) :=
+    (decodeBounded?_eq_some_iff (n := ⟨n.val, by omega⟩)).symm
+  unfold decodeBoundedAs?
+  constructor
+  -- `decodeBoundedAs?` gave `n`: then `decodeBounded?` read the same `n`, within the limit.
+  · intro hread
+    split at hread
+    · rename_i value after hbounded
+      split at hread
+      · simp only [Option.some.injEq, Prod.mk.injEq, Fin.ext_iff] at hread
+        obtain ⟨hvalue, rfl⟩ := hread
+        have hle : n.val ≤ MAX_COMPACT_SIZE := by omega
+        refine ⟨hle, (bounded hle).mpr ?_⟩
+        rw [hbounded]
+        simp [Fin.ext_iff, hvalue]
+      · simp at hread
+    · simp at hread
+  -- `bs` is `encode n ++ rest`: then `decodeBounded?` reads `n`, which fits in `w` bits.
+  · rintro ⟨hle, hbs⟩
+    rw [(bounded hle).mp hbs]
+    simp
+
+/-- At a width of at least 26 bits, `decodeBoundedAs?` rejects exactly what `decodeBounded?`
+rejects. -/
+theorem decodeBoundedAs?_eq_none_iff {w : Nat} (hw : 26 ≤ w) {bs : List UInt8} :
+    decodeBoundedAs? w bs = none ↔ decodeBounded? bs = none := by
+  -- A value within the limit is below `2^26`, so it fits in `w` bits.
+  have fits (value : Fin (MAX_COMPACT_SIZE + 1)) : value.val < 2^w :=
+    calc value.val < 2^26 := by have := value.isLt; simp only [MAX_COMPACT_SIZE] at this; omega
+      _ ≤ 2^w := Nat.pow_le_pow_right (by decide) hw
+  unfold decodeBoundedAs?
+  cases decodeBounded? bs with
+  | none => simp
+  | some read => simp [fits read.1]
 
 end Zcash.Encoding.CompactSize
