@@ -1,3 +1,5 @@
+import Zcash.Encoding.CompactSize
+
 /-!
 # zcash-encoding-lean
 
