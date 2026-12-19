@@ -27,3 +27,14 @@ jobs:
           kani-version: '0.68.0'
           command: './run.sh'
           working-directory: 'kani/compactsize'
+
+  fixture:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Regenerate the fixture without std
+        working-directory: rust/fixture
+        run: cargo run --release | cmp - ../../Zcash/Encoding/CompactSize/Fixture.lean
+      - name: Regenerate the fixture with std
+        working-directory: rust/fixture
+        run: cargo run --release --features std | cmp - ../../Zcash/Encoding/CompactSize/Fixture.lean
