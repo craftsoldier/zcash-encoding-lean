@@ -230,4 +230,175 @@ theorem decodeUInt?_val (ℓ lo : Nat) (hℓ : ℓ ≤ 64) (bs : List UInt8) :
   · rename_i h
     simp [h]
 
+/-! ## Each copy equals its statement
+
+For the readers, both sides are compared as a natural number and the bytes left, with every
+error of the copy read as `none`. -/
+
+/-- **`readUnbounded` is `decode?`.** The copy returns the value and the bytes left that
+`decode?` returns, and fails exactly when `decode?` gives `none`. -/
+theorem readUnbounded_eq_decode? (bs : List UInt8) :
+    (readUnbounded bs).toOption.map (fun p => (p.1.toNat, p.2)) =
+      (decode? bs).map (fun p => (p.1.val, p.2)) := by
+  cases bs with
+  | nil => simp [readUnbounded, run_bind, readExact_error, decode?, Except.toOption]
+  | cons b rest =>
+    -- The first byte is `b`; both sides branch on it.
+    have h1 : 1 ≤ (b :: rest).length := by simp
+    have hflag : (⟨((b :: rest).take 1).toArray, by simp⟩ : Vector UInt8 1)[0] = b := by simp
+    simp only [readUnbounded, run_bind, readExact_ok h1, run_ite, run_pure, run_throw, decode?,
+      hflag, List.drop_succ_cons, List.drop_zero]
+    by_cases hb : b < 253
+    -- Below 253: the byte is the value.
+    · have hb' : b ≤ 252 := by
+        rw [UInt8.le_iff_toNat_le]; rw [UInt8.lt_iff_toNat_lt] at hb
+        simp only [UInt8.toNat_ofNat] at *; omega
+      simp [hb, hb', Except.toOption]
+    · have hb' : ¬ b ≤ 252 := by
+        rw [UInt8.le_iff_toNat_le]; rw [UInt8.lt_iff_toNat_lt] at hb
+        simp only [UInt8.toNat_ofNat] at *; omega
+      simp only [hb, hb', ↓reduceIte, beq_iff_eq]
+      by_cases h253 : b = 253
+      -- 253: two more bytes, holding at least 253.
+      · simp only [h253, ↓reduceIte]
+        rw [decodeUInt?_val]
+        by_cases h : 2 ≤ rest.length
+        · simp only [readExact_ok h, UInt16.lt_iff_toNat_lt, u16FromLeBytes_toNat,
+            Vector.toList_mk]
+          by_cases hc : leNat (rest.take 2) < 253
+          · have : ¬ 253 ≤ leNat (rest.take 2) := by omega
+            simp [hc, this, h, Except.toOption]
+          · have : 253 ≤ leNat (rest.take 2) := by omega
+            simp [hc, this, h, Except.toOption, u16FromLeBytes_toNat]
+        · simp [readExact_error h, h, Except.toOption]
+      · simp only [h253, ↓reduceIte]
+        by_cases h254 : b = 254
+        -- 254: four more bytes, holding at least `0x10000`.
+        · simp only [h254, ↓reduceIte]
+          rw [decodeUInt?_val]
+          by_cases h : 4 ≤ rest.length
+          · simp only [readExact_ok h, UInt32.lt_iff_toNat_lt, u32FromLeBytes_toNat,
+              Vector.toList_mk]
+            by_cases hc : leNat (rest.take 4) < 65536
+            · have : ¬ 65536 ≤ leNat (rest.take 4) := by omega
+              simp [hc, this, h, Except.toOption]
+            · have : 65536 ≤ leNat (rest.take 4) := by omega
+              simp [hc, this, h, Except.toOption, u32FromLeBytes_toNat]
+          · simp [readExact_error h, h, Except.toOption]
+        -- 255: eight more bytes, holding at least `0x100000000`.
+        · simp only [h254, ↓reduceIte]
+          rw [decodeUInt?_val]
+          by_cases h : 8 ≤ rest.length
+          · simp only [readExact_ok h, UInt64.lt_iff_toNat_lt, u64FromLeBytes_toNat,
+              Vector.toList_mk]
+            by_cases hc : leNat (rest.take 8) < 4294967296
+            · have : ¬ 4294967296 ≤ leNat (rest.take 8) := by omega
+              simp [hc, this, h, Except.toOption]
+            · have : 4294967296 ≤ leNat (rest.take 8) := by omega
+              simp [hc, this, h, Except.toOption, u64FromLeBytes_toNat]
+          · simp [readExact_error h, h, Except.toOption]
+
+/-- **`read` is `decodeBounded?`.** -/
+theorem read_eq_decodeBounded? (bs : List UInt8) :
+    (read bs).toOption.map (fun p => (p.1.toNat, p.2)) =
+      (decodeBounded? bs).map (fun p => (p.1.val, p.2)) := by
+  have hu := readUnbounded_eq_decode? bs
+  simp only [read, run_bind, run_ite, run_throw, run_pure]
+  unfold decodeBounded?
+  cases hr : readUnbounded bs with
+  -- `readUnbounded` failed, so `decode?` gave `none`.
+  | error e =>
+    rw [hr] at hu
+    have hd : decode? bs = none := by simpa [Except.toOption] using hu.symm
+    simp [hd, Except.toOption]
+  -- `readUnbounded` read `s`, so `decode?` read the same number: both compare it to the limit.
+  | ok p =>
+    obtain ⟨s, rest⟩ := p
+    rw [hr] at hu
+    cases hd : decode? bs with
+    | none => rw [hd] at hu; simp [Except.toOption] at hu
+    | some q =>
+      obtain ⟨n, rest'⟩ := q
+      rw [hd] at hu
+      simp only [Except.toOption, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hu
+      obtain ⟨hs, rfl⟩ := hu
+      have hcond : s > MAX_COMPACT_SIZE.toUInt64 ↔ ¬ n.val ≤ CompactSize.MAX_COMPACT_SIZE := by
+        rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hs]
+        simp [MAX_COMPACT_SIZE, CompactSize.MAX_COMPACT_SIZE]
+      by_cases hle : n.val ≤ CompactSize.MAX_COMPACT_SIZE
+      · simp [hcond, hle, Except.toOption, hs]
+      · simp [hcond, hle, Except.toOption]
+
+/-- **`readT` is `decodeBoundedAs?`**, for an unsigned target type of `w` bits. -/
+theorem readT_eq_decodeBoundedAs? (w : Nat) (bs : List UInt8) :
+    (readT (tryFromUnsigned w) bs).toOption.map (fun p => (p.1.val, p.2)) =
+      (decodeBoundedAs? w bs).map (fun p => (p.1.val, p.2)) := by
+  have hr := read_eq_decodeBounded? bs
+  simp only [readT, run_bind]
+  unfold decodeBoundedAs?
+  cases hread : read bs with
+  -- `read` failed, so `decodeBounded?` gave `none`.
+  | error e =>
+    rw [hread] at hr
+    have hd : decodeBounded? bs = none := by simpa [Except.toOption] using hr.symm
+    simp [hd, Except.toOption]
+  -- `read` read `n`, so `decodeBounded?` read the same number: both ask whether it fits.
+  | ok p =>
+    obtain ⟨n, rest⟩ := p
+    rw [hread] at hr
+    cases hd : decodeBounded? bs with
+    | none => rw [hd] at hr; simp [Except.toOption] at hr
+    | some q =>
+      obtain ⟨m, rest'⟩ := q
+      rw [hd] at hr
+      simp only [Except.toOption, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hr
+      obtain ⟨hn, rfl⟩ := hr
+      by_cases hfit : m.val < 2^w
+      · simp [tryFromUnsigned, hn, hfit, run_pure, Except.toOption]
+      · simp [tryFromUnsigned, hn, hfit, run_throw, Except.toOption]
+
+/-- **`writeUnbounded` is `encode`.** The copy never fails, and appends `encode value`. -/
+theorem writeUnbounded_eq_encode (value : UInt64) (out : List UInt8) :
+    writeUnbounded value out = .ok ((), out ++ encode ⟨value.toNat, value.toNat_lt⟩) := by
+  -- Each row of `encode` writes its number with `leBytes`.
+  have e8 (h) : (I2LEOSP 8 ⟨value.toNat, h⟩).toList = leBytes 1 value.toNat :=
+    (leBytes_I2LEOSP 8 ⟨_, h⟩).symm
+  have e16 (h) : (I2LEOSP 16 ⟨value.toNat, h⟩).toList = leBytes 2 value.toNat :=
+    (leBytes_I2LEOSP 16 ⟨_, h⟩).symm
+  have e32 (h) : (I2LEOSP 32 ⟨value.toNat, h⟩).toList = leBytes 4 value.toNat :=
+    (leBytes_I2LEOSP 32 ⟨_, h⟩).symm
+  have e64 (h) : (I2LEOSP 64 ⟨value.toNat, h⟩).toList = leBytes 8 value.toNat :=
+    (leBytes_I2LEOSP 64 ⟨_, h⟩).symm
+  unfold writeUnbounded encode
+  simp only [run_ite, run_bind, run_writeAll, e8, e16, e32, e64, UInt64.lt_iff_toNat_lt,
+    UInt64.le_iff_toNat_le, u16ToLeBytes, u32ToLeBytes, u64ToLeBytes]
+  -- In each row the cast keeps the whole value, because the row's test bounds it.
+  by_cases c1 : value.toNat ≤ 252
+  · have hb : value.toUInt8 = UInt8.ofNat (value.toNat % 256) := by
+      rw [← UInt8.toNat_inj]; simp
+    simp [c1, show value.toNat < 253 by omega, leBytes, hb]
+  · by_cases c2 : value.toNat ≤ 65535
+    · have h16 : value.toUInt16.toNat = value.toNat := by
+        rw [UInt64.toNat_toUInt16]; omega
+      simp [c1, c2, h16, show ¬ value.toNat < 253 by omega]
+    · by_cases c3 : value.toNat ≤ 4294967295
+      · have h32 : value.toUInt32.toNat = value.toNat := by
+          rw [UInt64.toNat_toUInt32]; omega
+        simp [c1, c2, c3, h32, show ¬ value.toNat < 253 by omega]
+      · simp [c1, c2, c3, show ¬ value.toNat < 253 by omega]
+
+/-- **`write` is `encodeBounded?`.** The copy appends what `encodeBounded?` gives, and fails
+with `InvalidInput` exactly when `encodeBounded?` gives `none`. -/
+theorem write_eq_encodeBounded? (size : UInt64) (out : List UInt8) :
+    write size out = match encodeBounded? size.toNat with
+      | some bs => .ok ((), out ++ bs)
+      | none => .error .invalidInput := by
+  have hcond : size > MAX_COMPACT_SIZE.toUInt64 ↔ ¬ size.toNat ≤ CompactSize.MAX_COMPACT_SIZE := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt]
+    simp [MAX_COMPACT_SIZE, CompactSize.MAX_COMPACT_SIZE]
+  unfold write encodeBounded?
+  by_cases hle : size.toNat ≤ CompactSize.MAX_COMPACT_SIZE
+  · simp [hcond, hle, writeUnbounded_eq_encode]
+  · simp [hcond, hle, run_throw]
+
 end Zcash.Encoding.CompactSize.Model
