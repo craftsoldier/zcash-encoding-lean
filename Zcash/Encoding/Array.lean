@@ -125,6 +125,16 @@ theorem decode?_bytes_eq_some_iff {k n : Nat} {bs rest : List UInt8}
       bs = encode Vector.toList items ++ rest :=
   decode?_eq_some_iff decodeBytes?_eq_some_iff
 
+/-- `n` items of `k` bytes are written as `k · n` bytes. Protocol Spec §7.1 gives this length:
+`192 · nSpendsSapling` for `vSpendProofsSapling`. -/
+theorem length_encode_bytes {k n : Nat} (items : Vector (Vector UInt8 k) n) :
+    (encode Vector.toList items).length = k * n := by
+  -- `items` is some list `l` held as a vector, and `n` is `l.length`.
+  obtain ⟨⟨l⟩, rfl⟩ := items
+  induction l with
+  | nil => rfl
+  | cons item tail ih => simp [encode, ih, Nat.mul_succ, Nat.add_comm]
+
 -- Two items of 2 bytes. The byte after them is left over.
 example : decode? (decodeBytes? 2) 2 [1, 2, 3, 4, 5] = some (#v[#v[1, 2], #v[3, 4]], [5]) := by
   decide
