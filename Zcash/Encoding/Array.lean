@@ -85,4 +85,59 @@ theorem decode?_eq_some_iff {α : Type} {encodeItem : α → List UInt8}
   ⟨eq_encode_append_of_decode?_eq_some fun _ _ _ => (hitem _ _ _).mp,
     fun h => h ▸ decode?_encode_append (fun _ _ => (hitem _ _ _).mpr rfl) items rest⟩
 
+/-! ## Items of a fixed number of bytes
+
+Protocol Spec §7.1 gives `vSpendProofsSapling` the type `byte[192] [nSpendsSapling]` and
+`vSpendAuthSigsSapling` the type `byte[64] [nSpendsSapling]`. -/
+
+/-- Reads an item of `k` bytes: the next `k` bytes, or `none` if fewer are left.
+
+Not stated in the specification: derived from the item's type, such as `byte[192]` in Protocol
+Spec §7.1. -/
+def decodeBytes? (k : Nat) (bs : List UInt8) : Option (Vector UInt8 k × List UInt8) :=
+  if h : k ≤ bs.length then some (⟨(bs.take k).toArray, by simp; omega⟩, bs.drop k) else none
+
+example : decodeBytes? 2 [1, 2, 3] = some (#v[1, 2], [3]) := by decide
+example : decodeBytes? 2 [1, 2] = some (#v[1, 2], []) := by decide
+example : decodeBytes? 2 [1] = none := by decide
+
+/-- Reading an item of `k` bytes gives the item and `rest` exactly when the bytes are the item
+followed by `rest`. -/
+theorem decodeBytes?_eq_some_iff {k : Nat} (bs : List UInt8) (item : Vector UInt8 k)
+    (rest : List UInt8) :
+    decodeBytes? k bs = some (item, rest) ↔ bs = item.toList ++ rest := by
+  constructor
+  · intro h
+    simp only [decodeBytes?] at h
+    split at h
+    · simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      simp
+    · simp at h
+  · rintro rfl
+    simp [decodeBytes?, Vector.toList]
+
+/-- Reading `n` items of `k` bytes gives `items` and `rest` exactly when the bytes are those
+items followed by `rest`. Nothing is assumed. -/
+theorem decode?_bytes_eq_some_iff {k n : Nat} {bs rest : List UInt8}
+    {items : Vector (Vector UInt8 k) n} :
+    decode? (decodeBytes? k) n bs = some (items, rest) ↔
+      bs = encode Vector.toList items ++ rest :=
+  decode?_eq_some_iff decodeBytes?_eq_some_iff
+
+-- Two items of 2 bytes. The byte after them is left over.
+example : decode? (decodeBytes? 2) 2 [1, 2, 3, 4, 5] = some (#v[#v[1, 2], #v[3, 4]], [5]) := by
+  decide
+-- The third item is cut short. Nothing is returned, not the first two.
+example : decode? (decodeBytes? 2) 3 [1, 2, 3, 4, 5] = none := by decide
+-- A count of 0 reads nothing.
+example : decode? (decodeBytes? 2) 0 [1, 2] = some (#v[], [1, 2]) := by decide
+-- A count of 1 where 2 items were written. One is read and the other is left whole. The reader
+-- cannot tell that the count is wrong.
+example : decode? (decodeBytes? 2) 1 [1, 2, 3, 4] = some (#v[#v[1, 2]], [3, 4]) := by decide
+-- Two signatures of 64 bytes, as in `vSpendAuthSigsSapling`, followed by one more byte.
+example : decode? (decodeBytes? 64) 2
+      (List.replicate 64 0xAA ++ List.replicate 64 0xBB ++ [0x07]) =
+    some (#v[Vector.replicate 64 0xAA, Vector.replicate 64 0xBB], [0x07]) := by decide +kernel
+
 end Zcash.Encoding.Array
