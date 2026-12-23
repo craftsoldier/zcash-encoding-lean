@@ -1,0 +1,16 @@
+[package]
+name = "array-kani"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# `zcash_encoding` as published, in its two builds: without `std` (the default here) and with it.
+[features]
+std = ["zcash_encoding/std", "corez/std"]
+
+[dependencies]
+zcash_encoding = { version = "=0.5.1", default-features = false }
+corez = { version = "=0.1.1", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
