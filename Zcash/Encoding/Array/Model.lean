@@ -2,6 +2,30 @@ import Zcash.Encoding.Array
 
 /-!
 # A model of Array in `zcash_encoding` 0.5.1
+
+A hand transcription of `Array::read`, `Array::read_collected`, `Array::read_collected_mut` and
+`Array::write`, with proofs that the transcription meets the statements in
+`Zcash.Encoding.Array`.
+
+What is proved:
+
+- `read_eq_ok_iff`: `read` gives items and the bytes left exactly when `decode?` does.
+- `readCollectedMut_eq_read`: each collecting reader is `read`, then the collection built from
+  the list of items.
+- `write_eq_ok`: `write` appends `encode`.
+- `read_eq_error` and `write_eq_error`: what a failed read and a failed write return.
+
+The route, for the readers:
+
+1. The loop is written as the standard library's pieces: `Range`, `Map`, `GenericShunt`,
+   `fromIter`. Transcribed, and not proved equal to the Rust.
+2. `readCollectedMut_eq_countDown`: the pieces are `count` calls of the item reader in turn.
+   Proved.
+3. `countDown` against `decode?`, for an item reader that reads one item as `decodeItem?` does
+   (`ReadsAs`). Proved.
+
+Taken as given: that the transcription matches the Rust, and the five conditions on the caller
+listed under "The four functions".
 -/
 
 namespace Zcash.Encoding.Array.Model
@@ -440,5 +464,114 @@ theorem read_readExact_eq_ok_iff {w : Nat} (io : Io) (k : Nat) (count : Fin (2^w
         decode? (decodeBytes? k) count.val bs = some (v, rest) ∧ v.toList = items := by
   have := read_eq_ok_iff (readsAs_readExact io k) count bs items rest
   simpa using this
+
+/-! ## `write` against `encode` -/
+
+/-- `tryForEach` is the standard library's `forM`, in the monad that `Step` is. -/
+theorem tryForEach_eq_forM {σ ε α : Type} (f : α → Step σ ε Unit) (items : List α) :
+    tryForEach f items = items.forM (m := ExceptT ε (StateM σ)) f := by
+  funext s
+  induction items generalizing s with
+  | nil => rfl
+  | cons a as ih =>
+    simp only [tryForEach]
+    show _ = (ExceptT.bind (m := StateM σ) (f a) fun _ => as.forM f) s
+    simp only [ExceptT.bind, ExceptT.mk, ExceptT.bindCont, bind, StateT.bind]
+    cases hf : f a s with
+    | mk x s₁ =>
+      cases x with
+      | ok u => cases u; simpa using ih s₁
+      | error e => rfl
+
+/-- **`write` appends `encode`.** Writing `n` items succeeds and appends `encode` of them to
+the bytes `written s` that the writer holds, provided that in every state each item's write
+succeeds and appends that item's encoding. -/
+theorem write_eq_ok {σ ε α : Type} {written : σ → List UInt8} {func : α → Step σ ε Unit}
+    {encodeItem : α → List UInt8}
+    (h : ∀ a s, ∃ s', func a s = (.ok (), s') ∧ written s' = written s ++ encodeItem a)
+    {n : Nat} (items : Vector α n) (s : σ) :
+    ∃ s', write items.toList func s = (.ok (), s') ∧
+      written s' = written s ++ encode encodeItem items := by
+  -- `items` is some list `l` held as a vector, and `n` is `l.length`.
+  obtain ⟨⟨l⟩, rfl⟩ := items
+  induction l generalizing s with
+  | nil => exact ⟨s, by simp [write, tryForEach], by simp [encode]⟩
+  | cons item tail ih =>
+    have ih : ∀ s, ∃ s', write tail func s = (.ok (), s') ∧
+        written s' = written s ++ encode encodeItem (⟨⟨tail⟩, rfl⟩ : Vector α tail.length) := ih
+    obtain ⟨s₁, hf, hw⟩ := h item s
+    obtain ⟨s₂, ht, hw₂⟩ := ih s₁
+    refine ⟨s₂, ?_, ?_⟩
+    · simp only [write] at ht
+      simp [write, tryForEach, hf, ht]
+    · show written s₂ = written s ++
+        encode encodeItem (⟨⟨item :: tail⟩, rfl⟩ : Vector α (tail.length + 1))
+      simp [hw₂, hw, encode, List.append_assoc]
+
+/-- **First failed write.** When `write` fails, the items before some item `a` were written in
+turn and the write of `a` failed: `write` returns that call's error and the state it left.
+Nothing is assumed about `func`. -/
+theorem write_eq_error {σ ε α : Type} {func : α → Step σ ε Unit} {items : List α} {s s' : σ}
+    {e : ε} (h : write items func s = (.error e, s')) :
+    ∃ pre a post sk, items = pre ++ a :: post ∧ write pre func s = (.ok (), sk) ∧
+      func a sk = (.error e, s') := by
+  induction items generalizing s with
+  | nil => simp [write, tryForEach] at h
+  | cons a as ih =>
+    simp only [write, tryForEach] at h
+    cases hf : func a s with
+    | mk x s₁ =>
+      rw [hf] at h
+      cases x with
+      | error e₁ =>
+        simp only [Prod.mk.injEq, Except.error.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact ⟨[], a, as, s, rfl, by simp [write, tryForEach], hf⟩
+      | ok u =>
+        cases u
+        obtain ⟨pre, b, post, sk, rfl, hp, hb⟩ := ih (s := s₁) (by simpa [write] using h)
+        exact ⟨a :: pre, b, post, sk, rfl, by simpa [write, tryForEach, hf] using hp, hb⟩
+
+/-- `write` with `writeAll` as the item writer: items of `k` bytes, appended to a `Vec<u8>`. -/
+theorem write_writeAll_eq {k n : Nat} (items : Vector (Vector UInt8 k) n) (out : List UInt8) :
+    write items.toList (fun item => writeAll item.toList) out =
+      (.ok (), out ++ encode (fun item : Vector UInt8 k => item.toList) items) := by
+  obtain ⟨s', hw, hs⟩ := write_eq_ok (written := id) (func := fun item => writeAll item.toList)
+    (encodeItem := fun item : Vector UInt8 k => item.toList) (fun a s => ⟨_, rfl, rfl⟩) items out
+  rw [hw]
+  simp only [id] at hs
+  rw [hs]
+
+/-! ## Examples -/
+
+-- The count is 3, for a `usize` of 64 bits.
+
+example : read (⟨3, by decide⟩ : Fin (2^64)) (readExact .corez 2) [1, 2, 3, 4, 5, 6, 7] =
+    (.ok [#v[1, 2], #v[3, 4], #v[5, 6]], [7]) := by
+  rw [read, readCollected, readCollectedMut_eq_countDown]; rfl
+
+example : read (⟨3, by decide⟩ : Fin (2^64)) (readExact .std 2) [1, 2, 3, 4, 5, 6, 7] =
+    (.ok [#v[1, 2], #v[3, 4], #v[5, 6]], [7]) := by
+  rw [read, readCollected, readCollectedMut_eq_countDown]; rfl
+
+-- Two items are read and the third is not: `corez` leaves the last byte, `std` leaves none.
+example : read (⟨3, by decide⟩ : Fin (2^64)) (readExact .corez 2) [1, 2, 3, 4, 5] =
+    (.error .unexpectedEof, [5]) := by
+  rw [read, readCollected, readCollectedMut_eq_countDown]; rfl
+
+example : read (⟨3, by decide⟩ : Fin (2^64)) (readExact .std 2) [1, 2, 3, 4, 5] =
+    (.error .unexpectedEof, []) := by
+  rw [read, readCollected, readCollectedMut_eq_countDown]; rfl
+
+-- An item reader written in `do` notation: two calls of `read_exact`, giving a pair.
+example : read (⟨2, by decide⟩ : Fin (2^64))
+    (do let a ← readExact .corez 1; let b ← readExact .corez 1; pure (a[0], b[0]) :
+      ExceptT Error (StateM (List UInt8)) (UInt8 × UInt8))
+    [1, 2, 3, 4, 5] = (.ok [(1, 2), (3, 4)], [5]) := by
+  rw [read, readCollected, readCollectedMut_eq_countDown]; rfl
+
+-- Three items of 2, 1 and 0 bytes, written after the byte already in the `Vec<u8>`.
+example : write [[1, 2], [3], []] (fun item : List UInt8 => writeAll item) [9] =
+    (.ok (), [9, 1, 2, 3]) := rfl
 
 end Zcash.Encoding.Array.Model
