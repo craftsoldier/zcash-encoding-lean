@@ -169,4 +169,276 @@ def tryForEach {σ ε α : Type} (f : α → Step σ ε Unit) : List α → Step
 def write {σ ε α : Type} (items : List α) (func : α → Step σ ε Unit) : Step σ ε Unit :=
   tryForEach func items
 
+/-! ## How the loop runs -/
+
+/-- `n` calls of `func` in turn: the items, or the first failure and the state it left. -/
+def countDown {σ ε α : Type} (func : Step σ ε α) : Nat → Step σ ε (List α)
+  | 0, s => (.ok [], s)
+  | n + 1, s =>
+    match func s with
+    | (.error e, s') => (.error e, s')
+    | (.ok a, s') =>
+      match countDown func n s' with
+      | (.ok as, s'') => (.ok (a :: as), s'')
+      | (.error e, s'') => (.error e, s'')
+
+/-- `GenericShunt.next` while the range has numbers left: one call of `func`. -/
+private theorem GenericShunt.next_of_lt {w : Nat} {σ ε α : Type} (func : Step σ ε α)
+    (g : GenericShunt w σ ε) (hlt : g.iter.iter.start < g.iter.iter.stop) :
+    g.next func =
+      match func g.iter.state with
+      | (.ok a, s') => (some a, ⟨⟨(g.iter.iter.next).2, s'⟩, g.residual⟩)
+      | (.error e, s') => (none, ⟨⟨(g.iter.iter.next).2, s'⟩, some e⟩) := by
+  simp only [GenericShunt.next, Map.next, Range.next, hlt, ↓reduceDIte]
+  cases hf : func g.iter.state with
+  | mk x s₁ => cases x <;> rfl
+
+/-- `GenericShunt.next` once the range is used up: nothing, and no call of `func`. -/
+private theorem GenericShunt.next_of_not_lt {w : Nat} {σ ε α : Type} (func : Step σ ε α)
+    (g : GenericShunt w σ ε) (hlt : ¬ g.iter.iter.start < g.iter.iter.stop) :
+    g.next func = ((none : Option α), g) := by
+  simp [GenericShunt.next, Map.next, Range.next, hlt]
+
+/-- One turn of `fromIter`. -/
+private theorem fromIter_unfold {w : Nat} {σ ε α : Type} (func : Step σ ε α)
+    (g : GenericShunt w σ ε) (acc : List α) :
+    fromIter func g acc =
+      match g.next func with
+      | (some a, g') => fromIter func g' (acc ++ [a])
+      | (none, g') => (acc, g') := by
+  rw [fromIter]
+  split <;> rename_i h <;> simp [h]
+
+/-- The loop is `count` calls of `func` in turn, stopping at the first failure. -/
+theorem readCollectedMut_eq_countDown {w : Nat} {σ ε α β : Type} (build : List α → β)
+    (count : Fin (2^w)) (func : Step σ ε α) (s : σ) :
+    readCollectedMut build count func s =
+      match countDown func count.val s with
+      | (.ok as, s') => (.ok (build as), s')
+      | (.error e, s') => (.error e, s') := by
+  -- The same for a range of any `n` numbers and any items `acc` taken so far, where `p` is what
+  -- `fromIter` gives.
+  have key : ∀ (n : Nat) (r : Range w), r.stop.val - r.start.val = n → ∀ (acc : List α) (s : σ)
+      (p : List α × GenericShunt w σ ε), p = fromIter func ⟨⟨r, s⟩, none⟩ acc →
+      (match p.2.residual with
+        | some e => ((.error e : Except ε β), p.2.iter.state)
+        | none => (.ok (build p.1), p.2.iter.state)) =
+      match countDown func n s with
+      | (.ok as, s') => (.ok (build (acc ++ as)), s')
+      | (.error e, s') => (.error e, s') := by
+    intro n
+    induction n with
+    | zero =>
+      intro r hn acc s p hp
+      have hlt : ¬ r.start < r.stop := by simp [Fin.lt_def]; omega
+      rw [fromIter_unfold, GenericShunt.next_of_not_lt _ _ hlt] at hp
+      subst hp
+      simp [countDown]
+    | succ n ih =>
+      intro r hn acc s p hp
+      have hlt : r.start < r.stop := by simp [Fin.lt_def]; omega
+      rw [fromIter_unfold, GenericShunt.next_of_lt _ _ hlt] at hp
+      simp only [countDown]
+      cases hf : func s with
+      | mk x s₁ =>
+        rw [hf] at hp
+        cases x with
+        | error e =>
+          subst hp
+          rfl
+        | ok a =>
+          simp only at hp
+          rw [ih _ (by simp [Range.next, hlt]; omega) _ _ p hp]
+          cases hc : countDown func n s₁ with
+          | mk y s₂ => cases y <;> simp [hc]
+  have := key count.val ⟨⟨0, Nat.two_pow_pos w⟩, count⟩ (by simp) [] s _ rfl
+  simpa [readCollectedMut] using this
+
+/-! ## The readers against `decode?` -/
+
+/-- `func` reads one item as `decodeItem?` does, in every state `s`, from the bytes `bytes s`
+that the reader holds: the same item and the same bytes left, and a failure exactly when
+`decodeItem?` gives `none`. A `func` whose items depend on what it keeps between calls reads as
+no `decodeItem?`. -/
+structure ReadsAs {σ ε α : Type} (bytes : σ → List UInt8) (func : Step σ ε α)
+    (decodeItem? : List UInt8 → Option (α × List UInt8)) : Prop where
+  ok : ∀ s a rest, decodeItem? (bytes s) = some (a, rest) →
+    ∃ s', func s = (.ok a, s') ∧ bytes s' = rest
+  error : ∀ s, decodeItem? (bytes s) = none → ∃ e s', func s = (.error e, s')
+
+/-- Where `decode?` gives `items` and `rest`, `n` calls of `func` give the same. -/
+private theorem countDown_of_decode?_eq_some {σ ε α : Type} {bytes : σ → List UInt8}
+    {func : Step σ ε α} {decodeItem? : List UInt8 → Option (α × List UInt8)}
+    (h : ReadsAs bytes func decodeItem?) {n : Nat} {s : σ} {items : Vector α n}
+    {rest : List UInt8} (hd : decode? decodeItem? n (bytes s) = some (items, rest)) :
+    ∃ s', countDown func n s = (.ok items.toList, s') ∧ bytes s' = rest := by
+  induction n generalizing s with
+  | zero =>
+    simp only [decode?, Option.some.injEq, Prod.mk.injEq] at hd
+    obtain ⟨rfl, rfl⟩ := hd
+    exact ⟨s, by simp [countDown], rfl⟩
+  | succ n ih =>
+    cases h₁ : decodeItem? (bytes s) with
+    | none => simp [decode?, h₁] at hd
+    | some p =>
+      obtain ⟨item, r₁⟩ := p
+      cases h₂ : decode? decodeItem? n r₁ with
+      | none => simp [decode?, h₁, h₂] at hd
+      | some q =>
+        obtain ⟨tail, r₂⟩ := q
+        simp only [decode?, h₁, Option.pure_def, Option.bind_eq_bind, Option.bind_some, h₂,
+          Option.some.injEq, Prod.mk.injEq, Vector.mk_eq] at hd
+        obtain ⟨hitems, rfl⟩ := hd
+        have hlist : items.toList = item :: tail.toList := by
+          have := congrArg Array.toList hitems
+          simpa [Vector.toList] using this.symm
+        obtain ⟨s₁, hf, hb⟩ := h.ok s item r₁ h₁
+        obtain ⟨s₂, hc, hb₂⟩ := ih (s := s₁) (by rw [hb]; exact h₂)
+        exact ⟨s₂, by simp [countDown, hf, hc, hlist], hb₂⟩
+
+/-- Where `decode?` gives `none`, `n` calls of `func` fail. -/
+private theorem countDown_of_decode?_eq_none {σ ε α : Type} {bytes : σ → List UInt8}
+    {func : Step σ ε α} {decodeItem? : List UInt8 → Option (α × List UInt8)}
+    (h : ReadsAs bytes func decodeItem?) {n : Nat} {s : σ}
+    (hd : decode? decodeItem? n (bytes s) = none) :
+    ∃ e s', countDown func n s = (.error e, s') := by
+  induction n generalizing s with
+  | zero => simp [decode?] at hd
+  | succ n ih =>
+    cases h₁ : decodeItem? (bytes s) with
+    | none =>
+      obtain ⟨e, s₁, hf⟩ := h.error s h₁
+      exact ⟨e, s₁, by simp [countDown, hf]⟩
+    | some p =>
+      obtain ⟨item, r₁⟩ := p
+      obtain ⟨s₁, hf, hb⟩ := h.ok s item r₁ h₁
+      cases h₂ : decode? decodeItem? n r₁ with
+      | none =>
+        obtain ⟨e, s₂, hc⟩ := ih (s := s₁) (by rw [hb]; exact h₂)
+        exact ⟨e, s₂, by simp [countDown, hf, hc]⟩
+      | some q => simp [decode?, h₁, h₂] at hd
+
+/-- `read_collected` passes its arguments to `read_collected_mut`. -/
+theorem readCollected_eq_readCollectedMut {w : Nat} {σ ε α β : Type} (build : List α → β)
+    (count : Fin (2^w)) (func : Step σ ε α) :
+    readCollected build count func = readCollectedMut build count func := rfl
+
+/-- `read` passes its arguments to `read_collected`, for the `Vec` of items. -/
+theorem read_eq_readCollected {w : Nat} {σ ε α : Type} (count : Fin (2^w))
+    (func : Step σ ε α) : read count func = readCollected id count func := rfl
+
+/-- **`read_collected_mut` is `read`, then `build`.** What is proved of `read` holds of the two
+collecting readers, for the list that the collection is built from. -/
+theorem readCollectedMut_eq_read {w : Nat} {σ ε α β : Type} (build : List α → β)
+    (count : Fin (2^w)) (func : Step σ ε α) (s : σ) :
+    readCollectedMut build count func s =
+      match read count func s with
+      | (.ok items, s') => (.ok (build items), s')
+      | (.error e, s') => (.error e, s') := by
+  rw [read, readCollected, readCollectedMut_eq_countDown, readCollectedMut_eq_countDown]
+  cases countDown func count.val s with
+  | mk y s₂ => cases y <;> rfl
+
+/-- **`read` is `decode?`.** For a `usize` of any width `w`, `read` gives `items` and leaves the
+bytes `rest` exactly when `decode?` gives those items and `rest`, provided `func` reads one item
+as `decodeItem?` does. -/
+theorem read_eq_ok_iff {w : Nat} {σ ε α : Type} {bytes : σ → List UInt8} {func : Step σ ε α}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} (h : ReadsAs bytes func decodeItem?)
+    (count : Fin (2^w)) (s : σ) (items : List α) (rest : List UInt8) :
+    (∃ s', read count func s = (.ok items, s') ∧ bytes s' = rest) ↔
+      ∃ v : Vector α count.val,
+        decode? decodeItem? count.val (bytes s) = some (v, rest) ∧ v.toList = items := by
+  simp only [read, readCollected, readCollectedMut_eq_countDown, id]
+  cases hd : decode? decodeItem? count.val (bytes s) with
+  | none =>
+    obtain ⟨e, s₁, hc⟩ := countDown_of_decode?_eq_none h hd
+    simp [hc]
+  | some p =>
+    obtain ⟨v, r⟩ := p
+    obtain ⟨s₁, hc, hb⟩ := countDown_of_decode?_eq_some h hd
+    simp only [hc, Prod.mk.injEq, Except.ok.injEq, Option.some.injEq]
+    constructor
+    · rintro ⟨s', ⟨rfl, rfl⟩, rfl⟩
+      exact ⟨v, ⟨rfl, hb.symm⟩, rfl⟩
+    · rintro ⟨v', ⟨rfl, rfl⟩, rfl⟩
+      exact ⟨s₁, ⟨rfl, rfl⟩, hb⟩
+
+/-- A failure of `n` calls of `func` is `k` calls that succeed, then one that fails. -/
+theorem countDown_eq_error {σ ε α : Type} {func : Step σ ε α} {n : Nat} {s s' : σ} {e : ε}
+    (h : countDown func n s = (.error e, s')) :
+    ∃ k, k < n ∧ ∃ items sk, countDown func k s = (.ok items, sk) ∧ func sk = (.error e, s') := by
+  induction n generalizing s with
+  | zero => simp [countDown] at h
+  | succ n ih =>
+    simp only [countDown] at h
+    cases hf : func s with
+    | mk x s₁ =>
+      rw [hf] at h
+      cases x with
+      | error e₁ =>
+        simp only [Prod.mk.injEq, Except.error.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        exact ⟨0, by omega, [], s, by simp [countDown], hf⟩
+      | ok a =>
+        simp only at h
+        cases hc : countDown func n s₁ with
+        | mk y s₂ =>
+          rw [hc] at h
+          cases y with
+          | ok as => simp at h
+          | error e₂ =>
+            simp only [Prod.mk.injEq, Except.error.injEq] at h
+            obtain ⟨rfl, rfl⟩ := h
+            obtain ⟨k, hk, items, sk, hck, hfk⟩ := ih hc
+            exact ⟨k + 1, by omega, a :: items, sk, by simp [countDown, hf, hck], hfk⟩
+
+/-- **First failed read.** When `read` fails, fewer than `count` calls of `func` succeeded in
+turn and the next one failed: `read` returns that call's error and the state it left. Nothing is
+assumed about `func`. -/
+theorem read_eq_error {w : Nat} {σ ε α : Type} {func : Step σ ε α} {count : Fin (2^w)}
+    {s s' : σ} {e : ε} (h : read count func s = (.error e, s')) :
+    ∃ k, k < count.val ∧
+      ∃ items sk, countDown func k s = (.ok items, sk) ∧ func sk = (.error e, s') := by
+  rw [read, readCollected, readCollectedMut_eq_countDown] at h
+  cases hc : countDown func count.val s with
+  | mk y s₂ =>
+    rw [hc] at h
+    cases y with
+    | ok as => simp at h
+    | error e₂ =>
+      simp only [Prod.mk.injEq, Except.error.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact countDown_eq_error hc
+
+/-- With either library, `readExact` reads `k` bytes as `decodeBytes?` does. -/
+theorem readsAs_readExact (io : Io) (k : Nat) :
+    ReadsAs id (readExact io k) (decodeBytes? k) where
+  ok := by
+    intro bs a rest h
+    simp only [decodeBytes?, id] at h
+    split at h
+    · rename_i hk
+      simp only [Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      exact ⟨_, by simp [readExact, hk], rfl⟩
+    · simp at h
+  error := by
+    intro bs h
+    simp only [decodeBytes?, id] at h
+    split at h
+    · simp at h
+    · rename_i hk
+      exact ⟨.unexpectedEof, match io with | .corez => bs | .std => [],
+        by simp [readExact, hk]⟩
+
+/-- `read` with `readExact` as the item reader, with either library: `count` items of `k`
+bytes, exactly when `decode?` gives them. -/
+theorem read_readExact_eq_ok_iff {w : Nat} (io : Io) (k : Nat) (count : Fin (2^w))
+    (bs rest : List UInt8) (items : List (Vector UInt8 k)) :
+    read count (readExact io k) bs = (.ok items, rest) ↔
+      ∃ v : Vector (Vector UInt8 k) count.val,
+        decode? (decodeBytes? k) count.val bs = some (v, rest) ∧ v.toList = items := by
+  have := read_eq_ok_iff (readsAs_readExact io k) count bs items rest
+  simpa using this
+
 end Zcash.Encoding.Array.Model
