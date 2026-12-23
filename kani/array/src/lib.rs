@@ -11,7 +11,10 @@
 //! 3. A reader and writer that must not be used: `Array` itself never reads or writes. In the
 //!    transcription only the item function has the reader or the writer.
 //!
-//! To review: the six checks and the table.
+//! To review: the six checks and the first table. In the second table each control is a check
+//! on a reader or writer that is `Array`'s with one thing wrong, and names the claim it must
+//! fail on. Every claim the six checks make of `Array` is named by at least one control, which
+//! `run.sh` checks. The two assertions that begin "the table gives" are about the table.
 #![cfg(kani)]
 
 use core::cell::{Cell, RefCell};
@@ -19,15 +22,15 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use corez::io::{self, Read, Write};
 use zcash_encoding::Array;
 
-/// One of the three readers. Every check reads into a `Vec`, with an item reader that is an
-/// `Fn`.
+/// One of the three readers, or in the controls a reader that is wrong in one way. Every
+/// check reads into a `Vec`, with an item reader that is an `Fn`.
 trait ArrayReader {
     fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
     where
         F: Fn(&mut R) -> io::Result<E>;
 }
 
-/// `Array::write`.
+/// `Array::write`, or in the controls a writer that is wrong in one way.
 trait ArrayWriter {
     fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
     where
@@ -415,9 +418,10 @@ fn never_touches_the_writer<A: ArrayWriter, const L: usize>() {
 
 // `unwind` bounds every loop but one. Where a check compares two runs of bytes, CBMC takes
 // one turn of a loop of its own for each byte; `run.sh` bounds that loop by `compare`, the
-// longest run compared plus one.
+// longest run compared plus one. A control also names, after `fails`, the claim it must fail
+// on; `run.sh` checks that it failed on that claim and on nothing but claims of this file.
 macro_rules! checks {
-    ($($name:ident = (unwind $unwind:literal $(, compare $compare:literal)?)
+    ($($name:ident = (unwind $unwind:literal $(, compare $compare:literal)? $(, fails $fails:literal)?)
         $check:ident::<$($arg:tt),*>;)*) => {
         $(
             #[kani::proof]
@@ -469,4 +473,409 @@ checks! {
     read_collected_never_touches_the_reader     = (unwind 8)  never_touches_the_reader::<ReadCollected, 5>;
     read_collected_mut_never_touches_the_reader = (unwind 8)  never_touches_the_reader::<ReadCollectedMut, 5>;
     write_never_touches_the_writer              = (unwind 8)  never_touches_the_writer::<WriteFn, 5>;
+}
+
+// Controls. Each must FAIL, on the claim it names.
+
+/// Reads one item too few.
+struct OneItemTooFew;
+/// Reads one item too many.
+struct OneItemTooMany;
+/// Gives the items in reverse order.
+struct ItemsReversed;
+/// Gives the items without the last.
+struct LastItemDropped;
+/// Gives at most four items.
+struct FifthItemDropped;
+/// Calls the item reader once more when its first call fails.
+struct CallsAgainAfterAnError;
+/// Calls the item reader again when its first call fails with `Interrupted`.
+struct RetriesWhenInterrupted;
+/// Gives no items, and no error, when a call fails.
+struct ErrorSwallowed;
+/// Fails after reading the items.
+struct FailsAfterReading;
+/// Gives an error of another kind than the failing call's.
+struct ErrorKindChanged;
+/// Gives an error of the failing call's kind, without what it carried.
+struct ErrorRebuilt;
+/// Reads a byte from the reader before reading the items.
+struct TakesAByteFirst;
+/// Reads a byte from the reader between one item and the next.
+struct TakesAByteBetween;
+/// Reads a byte from the reader after reading the items.
+struct TakesAByteAfter;
+
+impl ArrayReader for OneItemTooFew {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count.saturating_sub(1), func)
+    }
+}
+
+impl ArrayReader for OneItemTooMany {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count.saturating_add(1), func)
+    }
+}
+
+impl ArrayReader for ItemsReversed {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let mut items = Array::read(reader, count, func)?;
+        items.reverse();
+        Ok(items)
+    }
+}
+
+impl ArrayReader for LastItemDropped {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let mut items = Array::read(reader, count, func)?;
+        items.pop();
+        Ok(items)
+    }
+}
+
+impl ArrayReader for FifthItemDropped {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let mut items = Array::read(reader, count, func)?;
+        items.truncate(4);
+        Ok(items)
+    }
+}
+
+impl ArrayReader for CallsAgainAfterAnError {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let first = Cell::new(true);
+        Array::read(reader, count, |r| {
+            let result = func(r);
+            if result.is_err() && first.get() {
+                let _ = func(r);
+            }
+            first.set(false);
+            result
+        })
+    }
+}
+
+impl ArrayReader for RetriesWhenInterrupted {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let first = Cell::new(true);
+        Array::read(reader, count, |r| {
+            let result = func(r);
+            let retry = first.get()
+                && matches!(&result, Err(e) if e.kind() == io::ErrorKind::Interrupted);
+            first.set(false);
+            if retry { func(r) } else { result }
+        })
+    }
+}
+
+impl ArrayReader for ErrorSwallowed {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count, func).or_else(|_| Ok(Vec::new()))
+    }
+}
+
+impl ArrayReader for FailsAfterReading {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count, func)?;
+        Err(io::Error::from(io::ErrorKind::Other))
+    }
+}
+
+/// A kind that is not `kind`.
+fn another_kind(kind: io::ErrorKind) -> io::ErrorKind {
+    if kind == io::ErrorKind::Other { io::ErrorKind::NotFound } else { io::ErrorKind::Other }
+}
+
+impl ArrayReader for ErrorKindChanged {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count, func).map_err(|e| io::Error::from(another_kind(e.kind())))
+    }
+}
+
+impl ArrayReader for ErrorRebuilt {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        Array::read(reader, count, func).map_err(|e| io::Error::from(e.kind()))
+    }
+}
+
+impl ArrayReader for TakesAByteFirst {
+    fn read<R: Read, E, F>(mut reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let mut byte = [0u8; 1];
+        let _ = reader.read(&mut byte);
+        Array::read(reader, count, func)
+    }
+}
+
+impl ArrayReader for TakesAByteBetween {
+    fn read<R: Read, E, F>(reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let first = Cell::new(true);
+        Array::read(reader, count, |r| {
+            if !first.get() {
+                let mut byte = [0u8; 1];
+                let _ = r.read(&mut byte);
+            }
+            first.set(false);
+            func(r)
+        })
+    }
+}
+
+impl ArrayReader for TakesAByteAfter {
+    fn read<R: Read, E, F>(mut reader: R, count: usize, func: F) -> io::Result<Vec<E>>
+    where
+        F: Fn(&mut R) -> io::Result<E>,
+    {
+        let result = Array::read(&mut reader, count, |r: &mut &mut R| func(&mut **r));
+        let mut byte = [0u8; 1];
+        let _ = reader.read(&mut byte);
+        result
+    }
+}
+
+/// Does not write the first item.
+struct FirstItemSkipped;
+/// Writes the first item after the others.
+struct FirstItemLast;
+/// Writes the first item twice.
+struct FirstItemTwice;
+/// Goes on to the next item after an item fails.
+struct GoesOnAfterAnError;
+/// Gives no error when a call fails.
+struct WriteErrorSwallowed;
+/// Fails after writing the items.
+struct FailsAfterWriting;
+/// Gives an error of another kind than the failing call's.
+struct WriteErrorKindChanged;
+/// Gives an error of the failing call's kind, without what it carried.
+struct WriteErrorRebuilt;
+/// Writes a byte to the writer before writing the items.
+struct WritesAByteFirst;
+/// Writes a byte to the writer between one item and the next.
+struct WritesAByteBetween;
+/// Writes a byte to the writer after writing the items.
+struct WritesAByteAfter;
+/// Flushes the writer after writing the items.
+struct FlushesAtTheEnd;
+
+impl ArrayWriter for FirstItemSkipped {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        Array::write(writer, items.into_iter().skip(1), func)
+    }
+}
+
+impl ArrayWriter for FirstItemLast {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let mut items = items.into_iter();
+        let first = items.next();
+        Array::write(writer, items.chain(first), func)
+    }
+}
+
+impl ArrayWriter for FirstItemTwice {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let first = Cell::new(true);
+        Array::write(writer, items, |w, item| {
+            if first.replace(false) {
+                func(w, item)?;
+            }
+            func(w, item)
+        })
+    }
+}
+
+impl ArrayWriter for GoesOnAfterAnError {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let first = RefCell::new(None);
+        let result = Array::write(writer, items, |w, item| {
+            if let Err(e) = func(w, item) {
+                first.borrow_mut().get_or_insert(e);
+            }
+            Ok(())
+        });
+        match first.into_inner() {
+            Some(e) => Err(e),
+            None => result,
+        }
+    }
+}
+
+impl ArrayWriter for WriteErrorSwallowed {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        Array::write(writer, items, func).or(Ok(()))
+    }
+}
+
+impl ArrayWriter for FailsAfterWriting {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        Array::write(writer, items, func)?;
+        Err(io::Error::from(io::ErrorKind::Other))
+    }
+}
+
+impl ArrayWriter for WriteErrorKindChanged {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        Array::write(writer, items, func).map_err(|e| io::Error::from(another_kind(e.kind())))
+    }
+}
+
+impl ArrayWriter for WriteErrorRebuilt {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        Array::write(writer, items, func).map_err(|e| io::Error::from(e.kind()))
+    }
+}
+
+impl ArrayWriter for WritesAByteFirst {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(mut writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let _ = writer.write(&[0u8]);
+        Array::write(writer, items, func)
+    }
+}
+
+impl ArrayWriter for WritesAByteBetween {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let first = Cell::new(true);
+        Array::write(writer, items, |w, item| {
+            if !first.get() {
+                let _ = w.write(&[0u8]);
+            }
+            first.set(false);
+            func(w, item)
+        })
+    }
+}
+
+impl ArrayWriter for WritesAByteAfter {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(mut writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let result = Array::write(&mut writer, items, |w: &mut &mut W, item| func(&mut **w, item));
+        let _ = writer.write(&[0u8]);
+        result
+    }
+}
+
+impl ArrayWriter for FlushesAtTheEnd {
+    fn write<W: Write, E, I: IntoIterator<Item = E>, F>(mut writer: W, items: I, func: F) -> io::Result<()>
+    where
+        F: Fn(&mut W, &E) -> io::Result<()>,
+    {
+        let result = Array::write(&mut writer, items, |w: &mut &mut W, item| func(&mut **w, item));
+        let _ = writer.flush();
+        result
+    }
+}
+
+checks! {
+    control_one_item_too_few             = (unwind 6, compare 5, fails "an accepted input holds count items")          reads_the_items::<OneItemTooFew, 1, 4>;
+    control_one_item_too_many            = (unwind 7, compare 5, fails "a rejected input does not hold count items")   reads_the_items::<OneItemTooMany, 1, 4>;
+    control_fifth_item_dropped           = (unwind 7, compare 12, fails "exactly count items are given")               reads_the_items::<FifthItemDropped, 2, 11>;
+    control_items_reversed               = (unwind 6, compare 5, fails "item i is the i-th run of K bytes")            reads_the_items::<ItemsReversed, 1, 4>;
+    control_byte_taken_after_the_items   = (unwind 6, compare 5, fails "the bytes after the items are left")           reads_the_items::<TakesAByteAfter, 1, 4>;
+    control_write_fails                  = (unwind 5, compare 3, fails "the list is written")                          writes_the_items::<FailsAfterWriting, 2, 3, 6>;
+    control_first_item_skipped           = (unwind 5, compare 3, fails "K bytes are written for each item")            writes_the_items::<FirstItemSkipped, 2, 3, 6>;
+    control_first_item_last              = (unwind 5, compare 3, fails "the i-th run of K bytes is item i")            writes_the_items::<FirstItemLast, 2, 3, 6>;
+
+    control_one_call_too_many            = (unwind 6, fails "at most count calls are made")                            reads_in_order_and_stops::<OneItemTooMany, 2, 3, false>;
+    control_byte_taken_first             = (unwind 5, fails "each call starts where the one before left")              reads_in_order_and_stops::<TakesAByteFirst, 2, 3, false>;
+    control_byte_taken_between           = (unwind 5, fails "each call starts where the one before left")              reads_in_order_and_stops::<TakesAByteBetween, 2, 3, false>;
+    control_called_after_an_error        = (unwind 5, fails "no call is made after a call that failed")                reads_in_order_and_stops::<CallsAgainAfterAnError, 2, 3, false>;
+    control_retried_when_interrupted     = (unwind 5, fails "no call is made after a call that failed")                reads_in_order_and_stops::<RetriesWhenInterrupted, 2, 3, false>;
+    control_byte_taken_after_the_calls   = (unwind 5, fails "the bytes left are those the last call left")             reads_in_order_and_stops::<TakesAByteAfter, 2, 3, false>;
+    control_one_call_too_few             = (unwind 5, fails "on success count calls were made")                        reads_in_order_and_stops::<OneItemTooFew, 2, 3, false>;
+    control_error_swallowed              = (unwind 5, fails "on success the last call succeeded")                      reads_in_order_and_stops::<ErrorSwallowed, 2, 3, false>;
+    control_last_item_dropped            = (unwind 5, fails "on success count items are given")                        reads_in_order_and_stops::<LastItemDropped, 2, 3, false>;
+    control_fifth_item_dropped_in_order  = (unwind 8, fails "on success count items are given")                        reads_in_order_and_stops::<FifthItemDropped, 3, 6, false>;
+    control_items_reversed_in_order      = (unwind 5, fails "item i is what call i returned")                          reads_in_order_and_stops::<ItemsReversed, 2, 3, false>;
+    control_read_fails                   = (unwind 5, fails "on failure the last call failed")                         reads_in_order_and_stops::<FailsAfterReading, 2, 3, false>;
+    control_error_kind_changed           = (unwind 5, fails "the error has the kind the failing call gave")            reads_in_order_and_stops::<ErrorKindChanged, 2, 3, false>;
+    control_error_rebuilt                = (unwind 5, fails "the error carries what the failing call's error carried") reads_in_order_and_stops::<ErrorRebuilt, 2, 3, true>;
+
+    control_first_item_twice             = (unwind 5, fails "at most one call is made for each item")                  writes_in_order_and_stops::<FirstItemTwice, 2, 3, 4, false>;
+    control_byte_written_first           = (unwind 5, fails "each call starts with the room the one before left")      writes_in_order_and_stops::<WritesAByteFirst, 2, 3, 4, false>;
+    control_byte_written_between         = (unwind 5, fails "each call starts with the room the one before left")      writes_in_order_and_stops::<WritesAByteBetween, 2, 3, 4, false>;
+    control_first_item_last_in_order     = (unwind 5, fails "call i is given item i")                                  writes_in_order_and_stops::<FirstItemLast, 2, 3, 4, false>;
+    control_goes_on_after_an_error       = (unwind 5, fails "no call is made after a call that failed")                writes_in_order_and_stops::<GoesOnAfterAnError, 2, 3, 4, false>;
+    control_byte_written_after_the_calls = (unwind 5, fails "the room left is what the last call left")                writes_in_order_and_stops::<WritesAByteAfter, 2, 3, 4, false>;
+    control_first_item_skipped_in_order  = (unwind 5, fails "on success one call was made for each item")              writes_in_order_and_stops::<FirstItemSkipped, 2, 3, 4, false>;
+    control_write_error_swallowed        = (unwind 5, fails "on success the last call succeeded")                      writes_in_order_and_stops::<WriteErrorSwallowed, 2, 3, 4, false>;
+    control_write_fails_in_order         = (unwind 5, fails "on failure the last call failed")                         writes_in_order_and_stops::<FailsAfterWriting, 2, 3, 4, false>;
+    control_write_error_kind_changed     = (unwind 5, fails "the error has the kind the failing call gave")            writes_in_order_and_stops::<WriteErrorKindChanged, 2, 3, 4, false>;
+    control_write_error_rebuilt          = (unwind 5, fails "the error carries what the failing call's error carried") writes_in_order_and_stops::<WriteErrorRebuilt, 2, 3, 4, true>;
+
+    control_reader_read_from             = (unwind 8, fails "the reader was read from")                                never_touches_the_reader::<TakesAByteFirst, 5>;
+    control_reader_one_call_too_few      = (unwind 8, fails "a read that succeeds made count calls")                   never_touches_the_reader::<OneItemTooFew, 5>;
+    control_writer_written_to            = (unwind 8, fails "the writer was written to")                               never_touches_the_writer::<WritesAByteFirst, 5>;
+    control_writer_flushed               = (unwind 8, fails "the writer was flushed")                                  never_touches_the_writer::<FlushesAtTheEnd, 5>;
+    control_writer_one_call_too_few      = (unwind 8, fails "a write that succeeds made one call for each item")       never_touches_the_writer::<FirstItemSkipped, 5>;
 }
