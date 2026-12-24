@@ -56,6 +56,13 @@ What is proved:
   - The count written is read back as the number of items, with the encodings of those items
     after it.
   - A list that is read has as many items as its count says.
+- Lists of bytes.
+  - A list of bytes is a list of items of one byte, for the writer and for the reader. A list
+    of bytes is written as its count's bytes and one byte for each, and is read exactly from
+    what is written for it.
+  - A list of bytes may be an item of a list: one spelling, the same end whatever follows, and
+    at least one byte. A list of lists of bytes is read exactly from what is written for it,
+    with nothing assumed.
 
 What is not stated:
 
@@ -799,5 +806,172 @@ theorem decodeUnbounded?_congr_of_length_lt {α : Type}
       rw [hsplit, List.length_append] at hbs
       omega
     simp only [array_decode?_congr_of_length_lt hitem hsame n.val hlength]
+
+/-! ## A list of bytes
+
+An Orchard proof is a count and then that many bytes: Protocol Spec §7.1 gives `proofsOrchard`
+the type `byte[sizeProofsOrchard]`. A script is written the same way. The specification does
+not state so: §7.1 gives `tx_in` and `tx_out` as "encoded as in Bitcoin". -/
+
+/-- Writes the count of `bytes`, then the bytes. `none` for more than `MAX_COMPACT_SIZE` bytes.
+
+Protocol Spec §7.1 gives `sizeProofsOrchard` before `proofsOrchard`. The limit is not stated in
+the specification, as for `encode?`. -/
+def encodeBytes? (bytes : List UInt8) : Option (List UInt8) :=
+  (CompactSize.encodeBounded? bytes.length).map (· ++ bytes)
+
+/-- Reads a count, then that many bytes, and gives them with the remaining bytes. `none` if the
+count is cut short, is not in its shortest form or is above `MAX_COMPACT_SIZE`, or if fewer
+bytes are left.
+
+Not stated in the specification: derived as the inverse of the writer. -/
+def decodeBytes? (bs : List UInt8) : Option (List UInt8 × List UInt8) :=
+  match CompactSize.decodeBounded? bs with
+  | none => none
+  | some (n, rest) =>
+    if n.val ≤ rest.length then some (rest.take n.val, rest.drop n.val) else none
+
+example : encodeBytes? [7, 8] = some [2, 7, 8] := by decide
+example : decodeBytes? [2, 7, 8, 9] = some ([7, 8], [9]) := by decide
+-- The count says 3 and only two bytes follow.
+example : decodeBytes? [3, 7, 8] = none := by decide
+
+/-- A list of bytes has an encoding exactly when it has at most `MAX_COMPACT_SIZE` bytes, and
+the encoding is the count and then the bytes. -/
+private theorem encodeBytes?_eq_some_iff {bytes enc : List UInt8} :
+    encodeBytes? bytes = some enc ↔
+      ∃ h : bytes.length ≤ CompactSize.MAX_COMPACT_SIZE, enc = CompactSize.encode
+        ⟨bytes.length, by simp only [CompactSize.MAX_COMPACT_SIZE] at h; omega⟩ ++ bytes := by
+  unfold encodeBytes? CompactSize.encodeBounded?
+  by_cases h : bytes.length ≤ CompactSize.MAX_COMPACT_SIZE
+  · simp [h, eq_comm]
+  · simp [h]
+
+/-- Writing a list of bytes is writing a list of items of one byte, none of them refused. -/
+theorem encodeBytes?_eq_encode? (bytes : List UInt8) :
+    encodeBytes? bytes = encode? (fun b : UInt8 => some [b]) bytes := by
+  simp [encodeBytes?, encode?_eq_map_flatMap]
+
+/-- What is written for a list of bytes is the count's bytes and then one byte for each.
+`zcash_encoding` 0.5.1 computes a size for a list of bytes without writing it
+(`Vector::serialized_size_of_u8_vec`, `lib.rs:275-278`). -/
+theorem length_of_encodeBytes?_eq_some {bytes enc : List UInt8}
+    (h : encodeBytes? bytes = some enc) :
+    ∃ hle : bytes.length ≤ CompactSize.MAX_COMPACT_SIZE,
+      enc.length = (CompactSize.encode
+        ⟨bytes.length, by simp only [CompactSize.MAX_COMPACT_SIZE] at hle; omega⟩).length +
+          bytes.length := by
+  obtain ⟨hle, rfl⟩ := encodeBytes?_eq_some_iff.mp h
+  exact ⟨hle, List.length_append⟩
+
+/-- Reading gives `bytes` and `rest` exactly when the input is what `encodeBytes?` writes for
+`bytes`, followed by `rest`. Nothing is assumed. The statement is the condition asked of an
+item where a list is read exactly from what is written for it, so a list of bytes may be an
+item. -/
+theorem decodeBytes?_eq_some_iff (bs bytes rest : List UInt8) :
+    decodeBytes? bs = some (bytes, rest) ↔
+      ∃ enc, encodeBytes? bytes = some enc ∧ bs = enc ++ rest := by
+  constructor
+  -- `decodeBytes?` accepted `bs`: the count is the number of bytes taken.
+  · intro h
+    unfold decodeBytes? at h
+    cases hcount : CompactSize.decodeBounded? bs with
+    | none => simp [hcount] at h
+    | some counted =>
+      obtain ⟨n, afterCount⟩ := counted
+      by_cases hle : n.val ≤ afterCount.length
+      · simp only [hcount, hle, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        have hbs := CompactSize.decodeBounded?_eq_some_iff.mp hcount
+        refine ⟨CompactSize.encode (n.castLE (by decide)) ++ afterCount.take n.val, ?_, ?_⟩
+        · unfold encodeBytes?
+          rw [List.length_take, Nat.min_eq_left hle, CompactSize.encodeBounded?_eq_some]
+          rfl
+        · rw [hbs, List.append_assoc, List.take_append_drop]
+      · simp [hcount, hle] at h
+  -- `bs` is the count of `bytes`, then `bytes`, then `rest`: the count is read back, and
+  -- that many bytes are `bytes`.
+  · rintro ⟨enc, henc, rfl⟩
+    obtain ⟨hle, rfl⟩ := encodeBytes?_eq_some_iff.mp henc
+    have hcount : CompactSize.decodeBounded?
+        (CompactSize.encode
+            ⟨bytes.length, by simp only [CompactSize.MAX_COMPACT_SIZE] at hle; omega⟩ ++
+          (bytes ++ rest)) = some (⟨bytes.length, by omega⟩, bytes ++ rest) :=
+      CompactSize.decodeBounded?_eq_some_iff.mpr rfl
+    unfold decodeBytes?
+    rw [List.append_assoc, hcount]
+    simp
+
+/-- Reading a list of bytes is reading a list of items of one byte, each given as an item of
+`Array.decodeBytes? 1`. -/
+theorem decodeBytes?_eq_decode? (bs : List UInt8) :
+    decodeBytes? bs = (decode? (Array.decodeBytes? 1) bs).map
+      fun read => (read.1.flatMap Vector.toList, read.2) := by
+  -- Each reader gives `bytes` and `rest` exactly from the count, the bytes and `rest`.
+  apply Option.ext
+  rintro ⟨bytes, rest⟩
+  -- An item of one byte is read exactly from its byte, and its writer never refuses.
+  have hitem : ∀ bs (item : Vector UInt8 1) rest, Array.decodeBytes? 1 bs = some (item, rest) ↔
+      ∃ enc, some item.toList = some enc ∧ bs = enc ++ rest := by
+    simp [Array.decodeBytes?_eq_some_iff]
+  simp only [Option.map_eq_some_iff, Prod.exists, Prod.mk.injEq, decodeBytes?_eq_some_iff,
+    decode?_eq_some_iff hitem, encode?_eq_map_flatMap, encodeBytes?]
+  constructor
+  · rintro ⟨enc, henc, rfl⟩
+    refine ⟨bytes.map (fun b => #v[b]), rest, ⟨enc, ?_, rfl⟩, ?_, rfl⟩
+    · simpa [List.flatMap_map] using henc
+    · simp [List.flatMap_map]
+  · rintro ⟨items, rest', ⟨enc, henc, rfl⟩, rfl, rfl⟩
+    have hlength : (items.flatMap Vector.toList).length = items.length := by
+      clear henc
+      induction items with
+      | nil => rfl
+      | cons item tail ih =>
+        rw [List.flatMap_cons, List.length_append, Vector.length_toList, ih, List.length_cons,
+          Nat.add_comm]
+    exact ⟨enc, by rw [hlength]; exact henc, rfl⟩
+
+/-! ## A list of bytes as an item
+
+A list of bytes meets each condition that the theorems for a list ask of an item, with nothing
+assumed. A theorem here that states such a condition takes its arguments in the order of the
+condition, so the theorem is passed as the condition with nothing around it. -/
+
+/-- A list of lists of bytes is read exactly from what is written for it, followed by the bytes
+left. Nothing is assumed: an inner list above the limit has no encoding, and then the outer
+list has none. -/
+theorem decode?_decodeBytes?_eq_some_iff (bs : List UInt8) (lists : List (List UInt8))
+    (rest : List UInt8) :
+    decode? decodeBytes? bs = some (lists, rest) ↔
+      ∃ enc, encode? encodeBytes? lists = some enc ∧ bs = enc ++ rest :=
+  decode?_eq_some_iff decodeBytes?_eq_some_iff
+
+-- Two lists of bytes, one of them empty: the count 2, then each list with its own count.
+example : encode? encodeBytes? [[7], []] = some [2, 1, 7, 0] := by decide
+example : decode? decodeBytes? [2, 1, 7, 0, 9] = some ([[7], []], [9]) := by decide
+
+/-- One spelling, for a list of bytes: two inputs that are read as the same bytes, with the
+same bytes left, are the same input. -/
+theorem eq_of_decodeBytes?_eq_some (bs₁ bs₂ : List UInt8) (read : List UInt8 × List UInt8)
+    (h₁ : decodeBytes? bs₁ = some read) (h₂ : decodeBytes? bs₂ = some read) : bs₁ = bs₂ :=
+  eq_of_forall_eq_some_iff decodeBytes?_eq_some_iff bs₁ bs₂ read h₁ h₂
+
+/-- Where a list of bytes ends: bytes added after the input change neither the bytes read nor
+where the reading stops. -/
+theorem decodeBytes?_append_of_decodeBytes?_eq_some (bs bytes rest more : List UInt8)
+    (h : decodeBytes? bs = some (bytes, rest)) :
+    decodeBytes? (bs ++ more) = some (bytes, rest ++ more) :=
+  append_of_forall_eq_some_iff decodeBytes?_eq_some_iff bs bytes rest more h
+
+/-- A list of bytes that is read took its bytes from the input: one for each, and at least one
+for the count. So a list of bytes is an item of at least one byte. -/
+theorem length_add_length_lt_of_decodeBytes?_eq_some {bs bytes rest : List UInt8}
+    (h : decodeBytes? bs = some (bytes, rest)) : rest.length + bytes.length < bs.length := by
+  obtain ⟨enc, henc, rfl⟩ := (decodeBytes?_eq_some_iff _ _ _).mp h
+  obtain ⟨hle, hlength⟩ := length_of_encodeBytes?_eq_some henc
+  have hone := one_le_length_encode
+    ⟨bytes.length, by simp only [CompactSize.MAX_COMPACT_SIZE] at hle; omega⟩
+  rw [List.length_append]
+  omega
 
 end Zcash.Encoding.Vector
