@@ -3,6 +3,9 @@ name = "compactsize-fixture"
 version = "0.0.0"
 edition = "2021"
 publish = false
+# `cargo run` with no `--bin` writes the CompactSize fixture; `--bin array` writes half of the
+# Array fixture.
+default-run = "compactsize-fixture"
 
 # `zcash_encoding` as published, in its two builds: without `std` (the default here) and with it.
 [features]

@@ -1,0 +1,3 @@
+# The fixtures hold the answers of this version of Rust and its standard library.
+[toolchain]
+channel = "1.98.0"
