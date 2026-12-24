@@ -28,3 +28,8 @@ jobs:
       - name: Regenerate the fixture with std
         working-directory: rust/fixture
         run: cargo run --release --features std | cmp - ../../Zcash/Encoding/CompactSize/Fixture.lean
+      - name: Regenerate the Array fixture, the half without std and then the half with it
+        working-directory: rust/fixture
+        run: |
+          { cargo run --release --bin array; cargo run --release --features std --bin array; } \
+            | cmp - ../../Zcash/Encoding/Array/Fixture.lean
