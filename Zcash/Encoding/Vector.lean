@@ -32,6 +32,21 @@ What is proved:
     when the same holds for one item. No item writer is needed.
   - An item that is read exactly from its own encoding has one spelling and the same end. So
     that one fact about an item gives one spelling and the same end for the list.
+- Work bounded by the bytes given.
+  - A list that is read took at least `k` bytes for each item and one for the count, for items
+    of at least `k` bytes. So the list has fewer items than bytes were given, for items of at
+    least one byte.
+  - A count that needs more bytes than follow it is refused, with or without the limit. So such
+    a count can be refused before any item is read, and for items of at least one byte the
+    limit is not what bounds the items read.
+  - The limit on the count only refuses, and refuses exactly the lists above it: the reader
+    with the limit gives a list exactly when the reader without it gives that list and the
+    list is within the limit.
+  - The limit decides nothing on fewer than `5 + 0x02000001 * k` bytes, for items of at least
+    `k` bytes: at most `0x02000005` bytes for items of one byte. The bound is exact for items
+    of exactly `k` bytes.
+  - The limit of an item that is itself a list decides nothing either: two item readers that
+    agree on fewer than `m` bytes give the same list from fewer than `m` bytes.
 - An honest count.
   - `encode?` agrees with `Written`, a description that shares nothing with its definition:
     the encoding built one item at a time from the empty list. For an item writer that never
@@ -545,5 +560,244 @@ theorem decodeBounded?_eq_some_of_decode?_eq_some {α : Type}
       n.val = items.length := by
   obtain ⟨n, afterCount, v, hcount, -, rfl⟩ := decode?_eq_some_iff_exists.mp h
   exact ⟨n, afterCount, hcount, v.length_toList.symm⟩
+
+/-! ## The count against the bytes
+
+A count is a claim by whoever writes the bytes. A refusal that compares the count with the bytes
+given is safe on every input, for items of at least one byte: a list that is read has fewer
+items than bytes were given. -/
+
+/-- A count takes at least one byte to write. -/
+private theorem one_le_length_encode (n : Fin (2^64)) : 1 ≤ (CompactSize.encode n).length := by
+  unfold CompactSize.encode
+  split
+  · simp
+  · split
+    · simp
+    · split <;> simp
+
+/-- A list that is read took its bytes from the input: at least `k` for each item, when
+reading one item takes at least `k`, and at least one for the count. -/
+theorem length_add_mul_lt_of_decode?_eq_some {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {k : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + k ≤ bs.length)
+    {bs rest : List UInt8} {items : List α} (h : decode? decodeItem? bs = some (items, rest)) :
+    rest.length + items.length * k < bs.length := by
+  obtain ⟨n, afterCount, v, hcount, hitems, rfl⟩ := decode?_eq_some_iff_exists.mp h
+  have hneeds := Array.length_add_mul_le_of_decode?_eq_some hitem hitems
+  have hone := one_le_length_encode (n.castLE (by decide))
+  rw [CompactSize.decodeBounded?_eq_some_iff.mp hcount, List.length_append,
+    Vector.length_toList]
+  omega
+
+/-- Bounded work: a count that needs more bytes than follow it is refused, when reading one item
+takes at least `k` bytes. So a reader may refuse on the count alone, before any item, and
+refuses nothing that a complete reading would accept. -/
+theorem decode?_eq_none_of_length_lt {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {k : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + k ≤ bs.length)
+    {bs afterCount : List UInt8} {n : Fin (CompactSize.MAX_COMPACT_SIZE + 1)}
+    (hcount : CompactSize.decodeBounded? bs = some (n, afterCount))
+    (hlt : afterCount.length < n.val * k) : decode? decodeItem? bs = none := by
+  unfold decode?
+  cases hitems : Array.decode? decodeItem? n.val afterCount with
+  | none => simp only [hcount, hitems]
+  | some read =>
+    have hneeds := Array.length_add_mul_le_of_decode?_eq_some hitem hitems
+    omega
+
+/-! ## Where the limit decides nothing
+
+`MAX_COMPACT_SIZE` refuses a large count whatever follows it. A refusal by a threshold is safe
+only where a complete reading would refuse the same bytes. The theorems here say where that
+holds for this limit: items of at least `k` bytes, on fewer than `5 + 0x02000001 * k` bytes. A
+block is at most 2,000,000 bytes (Protocol Spec §7.6). -/
+
+/-- The reader with no limit on its count: `decode?` with `CompactSize.decode?` in place of
+`CompactSize.decodeBounded?`.
+
+Not stated in the specification, and not a function of `zcash_encoding`. Defined to say where
+the limit changes what is read. -/
+def decodeUnbounded? {α : Type} (decodeItem? : List UInt8 → Option (α × List UInt8))
+    (bs : List UInt8) : Option (List α × List UInt8) :=
+  match CompactSize.decode? bs with
+  | none => none
+  | some (n, rest) =>
+    match Array.decode? decodeItem? n.val rest with
+    | none => none
+    | some (items, rest') => some (items.toList, rest')
+
+/-- The limit only refuses, and refuses exactly the lists above it: the reader with the limit
+gives a list exactly when the reader without it gives that list and the list has at most
+`MAX_COMPACT_SIZE` items. Nothing is asked of the items or of the number of bytes. -/
+theorem decode?_eq_some_iff_decodeUnbounded?_eq_some {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {bs rest : List UInt8}
+    {items : List α} :
+    decode? decodeItem? bs = some (items, rest) ↔
+      decodeUnbounded? decodeItem? bs = some (items, rest) ∧
+        items.length ≤ CompactSize.MAX_COMPACT_SIZE := by
+  constructor
+  · intro h
+    obtain ⟨n, afterCount, v, hcount, hitems, rfl⟩ := decode?_eq_some_iff_exists.mp h
+    -- The reader without the limit reads the same count.
+    have hfull : CompactSize.decode? bs = some (n.castLE (by decide), afterCount) :=
+      CompactSize.decode?_eq_some_iff.mpr (CompactSize.decodeBounded?_eq_some_iff.mp hcount)
+    refine ⟨by simp only [decodeUnbounded?, hfull, Fin.val_castLE, hitems], ?_⟩
+    rw [Vector.length_toList]
+    omega
+  · rintro ⟨h, hle⟩
+    unfold decodeUnbounded? at h
+    cases hfull : CompactSize.decode? bs with
+    | none => simp [hfull] at h
+    | some counted =>
+      obtain ⟨n, afterCount⟩ := counted
+      cases hitems : Array.decode? decodeItem? n.val afterCount with
+      | none => simp [hfull, hitems] at h
+      | some read =>
+        obtain ⟨v, afterItems⟩ := read
+        simp only [hfull, hitems, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨rfl, rfl⟩ := h
+        -- The count is the number of items, so the count is within the limit.
+        rw [Vector.length_toList] at hle
+        simp only [decode?, CompactSize.decodeBounded?, hfull, hle, ↓reduceDIte, hitems]
+
+/-- The count against the bytes needs no limit: the reader without it also refuses a count that
+needs more bytes than follow it, when reading one item takes at least `k` bytes. So for items
+of at least one byte the limit is not what bounds the items read. -/
+theorem decodeUnbounded?_eq_none_of_length_lt {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {k : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + k ≤ bs.length)
+    {bs afterCount : List UInt8} {n : Fin (2^64)}
+    (hcount : CompactSize.decode? bs = some (n, afterCount))
+    (hlt : afterCount.length < n.val * k) : decodeUnbounded? decodeItem? bs = none := by
+  unfold decodeUnbounded?
+  cases hitems : Array.decode? decodeItem? n.val afterCount with
+  | none => simp only [hcount, hitems]
+  | some read =>
+    have hneeds := Array.length_add_mul_le_of_decode?_eq_some hitem hitems
+    omega
+
+/-- A count above `0xFFFF` takes at least five bytes to write. -/
+private theorem five_le_length_encode {n : Fin (2^64)} (h : 0xFFFF < n.val) :
+    5 ≤ (CompactSize.encode n).length := by
+  unfold CompactSize.encode
+  split
+  · omega
+  · split
+    · omega
+    · split <;> simp
+
+/-- The limit decides nothing on fewer than `5 + 0x02000001 * k` bytes, when reading one item
+takes at least `k` bytes: the reader with the limit and the reader without it give the same
+answer. A count above the limit takes at least five bytes to write and needs at least
+`0x02000001 * k` bytes of items after it, so on these bytes both readers refuse it. -/
+theorem decode?_eq_decodeUnbounded?_of_length_lt {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {k : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + k ≤ bs.length)
+    {bs : List UInt8} (hbs : bs.length < 5 + 0x02000001 * k) :
+    decode? decodeItem? bs = decodeUnbounded? decodeItem? bs := by
+  unfold decode? decodeUnbounded? CompactSize.decodeBounded?
+  cases hcount : CompactSize.decode? bs with
+  | none => rfl
+  | some counted =>
+    obtain ⟨n, afterCount⟩ := counted
+    by_cases hle : n.val ≤ CompactSize.MAX_COMPACT_SIZE
+    -- Within the limit, the two readers are the same function.
+    · simp only [hle, ↓reduceDIte]
+      cases Array.decode? decodeItem? n.val afterCount <;> rfl
+    -- Above the limit, the reader without it needs more bytes than `bs` has.
+    · simp only [hle, ↓reduceDIte]
+      cases hitems : Array.decode? decodeItem? n.val afterCount with
+      | none => rfl
+      | some read =>
+        exfalso
+        obtain ⟨items, afterItems⟩ := read
+        have hneeds := Array.length_add_mul_le_of_decode?_eq_some hitem hitems
+        have hsplit := CompactSize.decode?_eq_some_iff.mp hcount
+        simp only [CompactSize.MAX_COMPACT_SIZE] at hle
+        have hfive := five_le_length_encode (n := n) (by omega)
+        have hlength : bs.length = (CompactSize.encode n).length + afterCount.length := by
+          rw [hsplit, List.length_append]
+        have hmul : 0x02000001 * k ≤ n.val * k := Nat.mul_le_mul_right k (by omega)
+        omega
+
+-- Items of at least one byte: the limit decides nothing on at most `0x02000005` bytes.
+example {α : Type} {decodeItem? : List UInt8 → Option (α × List UInt8)}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + 1 ≤ bs.length)
+    {bs : List UInt8} (hbs : bs.length ≤ 0x02000005) :
+    decode? decodeItem? bs = decodeUnbounded? decodeItem? bs :=
+  decode?_eq_decodeUnbounded?_of_length_lt hitem (by omega)
+
+/-- The first count above the limit, `0x02000001`.
+
+Not stated in the specification: one more than `MAX_COMPACT_SIZE`. -/
+private def firstRefused : Fin (2^64) := ⟨0x02000001, by decide⟩
+
+/-- The bound is exact for items of exactly `k` bytes: on `5 + 0x02000001 * k` bytes there is
+an input that the reader with the limit refuses and the reader without it accepts. The input is
+the count `0x02000001` and that many items.
+
+So a bound on the bytes and a smallest item are both needed. For items of no bytes the input is
+the five bytes of the count. -/
+theorem exists_decode?_eq_none_and_decodeUnbounded?_isSome (k : Nat) :
+    ∃ bs : List UInt8, bs.length = 5 + 0x02000001 * k ∧
+      decode? (Array.decodeBytes? k) bs = none ∧
+      (decodeUnbounded? (Array.decodeBytes? k) bs).isSome := by
+  -- `0x02000001` items of `k` zero bytes each.
+  let items : Vector (Vector UInt8 k) firstRefused.val :=
+    Vector.replicate _ (Vector.replicate k 0)
+  refine ⟨CompactSize.encode firstRefused ++ (Array.encode Vector.toList items ++ []),
+    ?_, ?_, ?_⟩
+  · rw [List.length_append, List.append_nil, Array.length_encode_bytes,
+      show (CompactSize.encode firstRefused).length = 5 by decide, Nat.mul_comm]
+    rfl
+  · unfold decode? CompactSize.decodeBounded?
+    rw [CompactSize.decode?_encode_append]
+    simp only [show ¬ firstRefused.val ≤ CompactSize.MAX_COMPACT_SIZE by decide, ↓reduceDIte]
+  · unfold decodeUnbounded?
+    rw [CompactSize.decode?_encode_append]
+    have hitems := Array.decode?_encode_append
+      (fun item rest => (Array.decodeBytes?_eq_some_iff _ item rest).mpr rfl) items []
+    simp only [hitems, Option.isSome_some]
+
+/-- Two item readers that agree on fewer than `m` bytes read the same `n` items from fewer than
+`m` bytes, when the first leaves no more bytes than it is given. -/
+private theorem array_decode?_congr_of_length_lt {α : Type}
+    {decodeItem? decodeItem'? : List UInt8 → Option (α × List UInt8)} {m : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length ≤ bs.length)
+    (hsame : ∀ bs : List UInt8, bs.length < m → decodeItem? bs = decodeItem'? bs)
+    (n : Nat) {bs : List UInt8} (hbs : bs.length < m) :
+    Array.decode? decodeItem? n bs = Array.decode? decodeItem'? n bs := by
+  induction n generalizing bs with
+  | zero => rfl
+  | succ n ih =>
+    simp only [Array.decode?, ← hsame bs hbs]
+    cases hfirst : decodeItem? bs with
+    | none => rfl
+    | some first =>
+      obtain ⟨item, rest⟩ := first
+      simp only [Option.bind_eq_bind, Option.bind_some,
+        ih (Nat.lt_of_le_of_lt (hitem _ _ _ hfirst) hbs)]
+
+/-- The limit of an item decides nothing either, on few enough bytes. Two item readers that
+agree on fewer than `m` bytes give the same list from fewer than `m` bytes, when the first
+leaves no more bytes than it is given. So where an item is a list, its reader with the limit
+may be exchanged for its reader without, at every depth. -/
+theorem decodeUnbounded?_congr_of_length_lt {α : Type}
+    {decodeItem? decodeItem'? : List UInt8 → Option (α × List UInt8)} {m : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length ≤ bs.length)
+    (hsame : ∀ bs : List UInt8, bs.length < m → decodeItem? bs = decodeItem'? bs)
+    {bs : List UInt8} (hbs : bs.length < m) :
+    decodeUnbounded? decodeItem? bs = decodeUnbounded? decodeItem'? bs := by
+  unfold decodeUnbounded?
+  cases hcount : CompactSize.decode? bs with
+  | none => rfl
+  | some counted =>
+    obtain ⟨n, afterCount⟩ := counted
+    have hsplit := CompactSize.decode?_eq_some_iff.mp hcount
+    have hlength : afterCount.length < m := by
+      rw [hsplit, List.length_append] at hbs
+      omega
+    simp only [array_decode?_congr_of_length_lt hitem hsame n.val hlength]
 
 end Zcash.Encoding.Vector
