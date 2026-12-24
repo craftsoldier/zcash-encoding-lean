@@ -85,6 +85,38 @@ theorem decode?_eq_some_iff {α : Type} {encodeItem : α → List UInt8}
   ⟨eq_encode_append_of_decode?_eq_some fun _ _ _ => (hitem _ _ _).mp,
     fun h => h ▸ decode?_encode_append (fun _ _ => (hitem _ _ _).mpr rfl) items rest⟩
 
+/-- Reading `n` items takes at least `n * k` bytes, when reading one item takes at least `k`.
+So a count can be at most the number of bytes given, for items of at least one byte. -/
+theorem length_add_mul_le_of_decode?_eq_some {α : Type}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)} {k : Nat}
+    (hitem : ∀ bs item rest, decodeItem? bs = some (item, rest) → rest.length + k ≤ bs.length)
+    {n : Nat} {bs rest : List UInt8} {items : Vector α n}
+    (h : decode? decodeItem? n bs = some (items, rest)) :
+    rest.length + n * k ≤ bs.length := by
+  induction n generalizing bs with
+  -- No items: nothing is read, so `rest` is `bs`.
+  | zero =>
+    simp only [decode?, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨_, rfl⟩ := h
+    omega
+  -- One item takes at least `k` bytes, and by induction the other `n` take at least `n * k`.
+  | succ n ih =>
+    cases hfirst : decodeItem? bs with
+    | none => simp [decode?, hfirst] at h
+    | some first =>
+      obtain ⟨item, afterFirst⟩ := first
+      cases hothers : decode? decodeItem? n afterFirst with
+      | none => simp [decode?, hfirst, hothers] at h
+      | some others =>
+        obtain ⟨tail, afterOthers⟩ := others
+        simp only [decode?, hfirst, hothers, Option.pure_def, Option.bind_eq_bind,
+          Option.bind_some, Option.some.injEq, Prod.mk.injEq] at h
+        obtain ⟨_, rfl⟩ := h
+        have hone := hitem _ _ _ hfirst
+        have hrest := ih hothers
+        rw [Nat.succ_mul]
+        omega
+
 /-! ## Items of a fixed number of bytes
 
 Protocol Spec §7.1 gives `vSpendProofsSapling` the type `byte[192] [nSpendsSapling]` and
@@ -116,6 +148,14 @@ theorem decodeBytes?_eq_some_iff {k : Nat} (bs : List UInt8) (item : Vector UInt
     · simp at h
   · rintro rfl
     simp [decodeBytes?, Vector.toList]
+
+/-- Reading an item of `k` bytes takes exactly `k` bytes. So one item of `k` bytes takes at
+least `k`, which is what the count of bytes for `n` items asks of an item. -/
+theorem length_add_eq_of_decodeBytes?_eq_some {k : Nat} {bs rest : List UInt8}
+    {item : Vector UInt8 k} (h : decodeBytes? k bs = some (item, rest)) :
+    rest.length + k = bs.length := by
+  rw [(decodeBytes?_eq_some_iff _ _ _).mp h, List.length_append, Vector.length_toList,
+    Nat.add_comm]
 
 /-- Reading `n` items of `k` bytes gives `items` and `rest` exactly when the bytes are those
 items followed by `rest`. Nothing is assumed. -/
