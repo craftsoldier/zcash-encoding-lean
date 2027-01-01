@@ -1,0 +1,390 @@
+import Zcash.Encoding.Vector
+import Zcash.Encoding.CompactSize.Model
+import Zcash.Encoding.Array.Model
+
+/-!
+# A model of Vector in `zcash_encoding` 0.5.1
+
+A hand transcription of the `Vector` functions, with proofs that the transcription meets the
+statements in `Zcash.Encoding.Vector`.
+
+A `Vector` function reads or writes the count and then calls `Array`'s. The count's functions
+are written here a second time, with the reader and the writer as parameters: a reader is its
+`read_exact` and a writer its `write_all`, each a `Step` that keeps its state when it fails.
+So what a failed call leaves can be said, which `Zcash.Encoding.CompactSize.Model` does not
+say. The second copy is proved to agree with the first.
+
+Taken as given: that the transcription matches the Rust.
+-/
+
+namespace Zcash.Encoding.Vector.Model
+
+open Zcash.Encoding.Array.Model (Step Io ReadsAs)
+
+/-! ## Stand-ins for what the Rust calls -/
+
+/-- A reader `R: Read`, given by its `read_exact`: for each `k`, a call that gives `k` bytes or
+fails, and may change the reader's state `σ`. -/
+abbrev ReadExact (σ ε : Type) := (k : Nat) → Step σ ε (Vector UInt8 k)
+
+/-- A writer `W: Write`, given by its `write_all`: a call that takes some bytes and may change
+the writer's state `σ`. -/
+abbrev WriteAll (σ ε : Type) := List UInt8 → Step σ ε Unit
+
+/-- `Ok(a)`: gives `a` and leaves the state alone. -/
+def succeed {σ ε α : Type} (a : α) : Step σ ε α := fun s => (.ok a, s)
+
+/-- `return Err(e)`: fails with `e` and leaves the state alone. -/
+def fail {σ ε α : Type} (e : ε) : Step σ ε α := fun s => (.error e, s)
+
+/-- `let a = x?; f(a)`: runs `x`, then `f` on what it gave, from the state `x` left. A failure
+of `x` is returned with the state it left, and `f` is not run. -/
+def andThen {σ ε α β : Type} (x : Step σ ε α) (f : α → Step σ ε β) : Step σ ε β := fun s =>
+  match x s with
+  | (.ok a, s') => f a s'
+  | (.error e, s') => (.error e, s')
+
+/-- A byte slice `&[u8]` as the reader, with either library (`corez` 0.1.1,
+`src/io/impls.rs:84-92`; the standard library's `impl Read for &[u8]`). `unexpectedEof` is the
+error that `read_exact` returns when too few bytes are left. -/
+def sliceReader {ε : Type} (io : Io) (unexpectedEof : ε) : ReadExact (List UInt8) ε := fun k bs =>
+  match Array.Model.readExact io k bs with
+  | (.ok bytes, rest) => (.ok bytes, rest)
+  | (.error _, rest) => (.error unexpectedEof, rest)
+
+/-- A `Vec<u8>` as the writer: `write_all` appends and never fails. -/
+def vecWriter {ε : Type} : WriteAll (List UInt8) ε := fun buf out => (.ok (), out ++ buf)
+
+/-! ## The count -/
+
+namespace Count
+
+/-- `CompactSize::read_unbounded`, `src/lib.rs:66-104`. -/
+def readUnbounded {σ ε : Type} (readExact : ReadExact σ ε) (invalidInput : ε) : Step σ ε UInt64 :=
+  andThen (readExact 1) fun flagBytes =>
+  let flag := flagBytes[0]
+  if flag < 253 then
+    succeed flag.toUInt64
+  else if flag == 253 then
+    andThen (readExact 2) fun bytes =>
+    let n := CompactSize.Model.u16FromLeBytes bytes
+    if n < 253 then fail invalidInput else succeed n.toUInt64
+  else if flag == 254 then
+    andThen (readExact 4) fun bytes =>
+    let n := CompactSize.Model.u32FromLeBytes bytes
+    if n < 0x10000 then fail invalidInput else succeed n.toUInt64
+  else
+    andThen (readExact 8) fun bytes =>
+    let n := CompactSize.Model.u64FromLeBytes bytes
+    if n < 0x100000000 then fail invalidInput else succeed n
+
+/-- `CompactSize::read`, `src/lib.rs:49-57`. -/
+def read {σ ε : Type} (readExact : ReadExact σ ε) (invalidInput : ε) : Step σ ε UInt64 :=
+  andThen (readUnbounded readExact invalidInput) fun s =>
+  if s > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 then fail invalidInput else succeed s
+
+/-- `CompactSize::read_t`, `src/lib.rs:108-116`. `tryFrom` is `<T>::try_from`. -/
+def readT {σ ε T : Type} (readExact : ReadExact σ ε) (invalidInput : ε)
+    (tryFrom : UInt64 → Option T) : Step σ ε T :=
+  andThen (read readExact invalidInput) fun n =>
+  match tryFrom n with
+  | some t => succeed t
+  | none => fail invalidInput
+
+/-- `CompactSize::write_unbounded`, `src/lib.rs:138-154`. -/
+def writeUnbounded {σ ε : Type} (writeAll : WriteAll σ ε) (value : UInt64) : Step σ ε Unit :=
+  if value < 253 then
+    writeAll [value.toUInt8]
+  else if value ≤ 0xFFFF then
+    andThen (writeAll [253]) fun _ => writeAll (CompactSize.Model.u16ToLeBytes value.toUInt16)
+  else if value ≤ 0xFFFFFFFF then
+    andThen (writeAll [254]) fun _ => writeAll (CompactSize.Model.u32ToLeBytes value.toUInt32)
+  else
+    andThen (writeAll [255]) fun _ => writeAll (CompactSize.Model.u64ToLeBytes value)
+
+/-- `CompactSize::write`, `src/lib.rs:123-131`, for a `usize` of `w` bits. The cast
+`size as u64` is `UInt64.ofNat`, which keeps the low 64 bits as the cast does. -/
+def write {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat} (size : Fin (2^w)) :
+    Step σ ε Unit :=
+  let size64 := UInt64.ofNat size.val
+  if size64 > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 then fail invalidInput
+  else writeUnbounded writeAll size64
+
+end Count
+
+/-!
+## The count against the CompactSize transcription
+
+A reader *holds its bytes* when the bytes it has yet to give are part of its state, `bytes s`,
+and a request for `k` of them gives the next `k` and leaves the rest, or fails when fewer are
+left: `ReadsAs bytes (readExact k) (Array.decodeBytes? k)` for every `k`. A byte slice and a
+cursor hold their bytes. A socket does not, and the theorems about reading say nothing of it.
+-/
+
+/-- `x` does what the step `x'` of `Zcash.Encoding.CompactSize.Model` does on the bytes
+`bytes s` that the reader holds: the same value and the same bytes left, and a failure exactly
+when `x'` fails. Where `x'` fails with `InvalidInput`, `x` fails with `invalidInput`. Which
+error `x` returns otherwise is the reader's. The state a failure leaves is not stated: after
+a short read it is the reader's, and after a refusal the examples show it. -/
+def Follows {σ ε α : Type} (bytes : σ → List UInt8) (invalidInput : ε) (x : Step σ ε α)
+    (x' : CompactSize.Model.Read α) : Prop :=
+  ∀ s, match x' (bytes s) with
+    | .ok (a, rest) => ∃ s', x s = (.ok a, s') ∧ bytes s' = rest
+    | .error e' => ∃ e s', x s = (.error e, s') ∧ (e' = .invalidInput → e = invalidInput)
+
+section Follows
+variable {σ ε α β : Type} {bytes : σ → List UInt8} {invalidInput : ε}
+
+/-- `Ok(a)` follows `pure a`. -/
+private theorem follows_succeed (a : α) :
+    Follows bytes invalidInput (succeed a) (pure a : CompactSize.Model.Read α) :=
+  fun s => ⟨s, rfl, rfl⟩
+
+/-- Failing with `invalidInput` follows throwing `InvalidInput`. -/
+private theorem follows_fail :
+    Follows bytes invalidInput (fail invalidInput)
+      (throw .invalidInput : CompactSize.Model.Read α) :=
+  fun s => ⟨invalidInput, s, rfl, fun _ => rfl⟩
+
+/-- A branch on the same condition follows, when each side does. -/
+private theorem follows_ite (c : Prop) [Decidable c] {x y : Step σ ε α}
+    {x' y' : CompactSize.Model.Read α} (hx : Follows bytes invalidInput x x')
+    (hy : Follows bytes invalidInput y y') :
+    Follows bytes invalidInput (if c then x else y) (if c then x' else y') := by
+  split <;> assumption
+
+/-- One step after another follows, when each step does. -/
+private theorem follows_andThen {x : Step σ ε α} {x' : CompactSize.Model.Read α}
+    {f : α → Step σ ε β} {f' : α → CompactSize.Model.Read β}
+    (hx : Follows bytes invalidInput x x') (hf : ∀ a, Follows bytes invalidInput (f a) (f' a)) :
+    Follows bytes invalidInput (andThen x f) (x' >>= f') := by
+  intro s
+  have hs := hx s
+  rw [CompactSize.Model.run_bind]
+  cases hx' : x' (bytes s) with
+  | error e' =>
+    rw [hx'] at hs
+    obtain ⟨e, s', hxs, he⟩ := hs
+    exact ⟨e, s', by simp [andThen, hxs], he⟩
+  | ok p =>
+    obtain ⟨a, rest⟩ := p
+    rw [hx'] at hs
+    obtain ⟨s', hxs, rfl⟩ := hs
+    have := hf a s'
+    simpa [andThen, hxs] using this
+
+/-- A reader that reads `k` bytes as `Array.decodeBytes?` does follows
+`CompactSize.Model.readExact`. -/
+private theorem follows_readExact {readExact : ReadExact σ ε}
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k)) (k : Nat) :
+    Follows bytes invalidInput (readExact k) (CompactSize.Model.readExact k) := by
+  intro s
+  unfold CompactSize.Model.readExact
+  by_cases hk : k ≤ (bytes s).length
+  · simp only [hk, ↓reduceDIte]
+    exact (hread k).ok s _ _ (by simp [Array.decodeBytes?, hk])
+  · simp only [hk, ↓reduceDIte]
+    obtain ⟨e, s', h⟩ := (hread k).error s (by simp [Array.decodeBytes?, hk])
+    exact ⟨e, s', h, by simp⟩
+
+/-- **The count's `readT` follows `CompactSize.Model.readT`**, for a reader that holds its
+bytes. -/
+theorem Count.readT_follows {T : Type} {readExact : ReadExact σ ε}
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k))
+    (tryFrom : UInt64 → Option T) :
+    Follows bytes invalidInput (Count.readT readExact invalidInput tryFrom)
+      (CompactSize.Model.readT tryFrom) := by
+  have hr := follows_readExact (invalidInput := invalidInput) hread
+  unfold Count.readT CompactSize.Model.readT Count.read CompactSize.Model.read
+    Count.readUnbounded CompactSize.Model.readUnbounded
+  refine follows_andThen (follows_andThen (follows_andThen (hr 1) fun flagBytes => ?_)
+    fun s => follows_ite _ follows_fail (follows_succeed s)) fun n => ?_
+  · refine follows_ite _ (follows_succeed _) (follows_ite _ ?_ (follows_ite _ ?_ ?_))
+    · exact follows_andThen (hr 2) fun _ => follows_ite _ follows_fail (follows_succeed _)
+    · exact follows_andThen (hr 4) fun _ => follows_ite _ follows_fail (follows_succeed _)
+    · exact follows_andThen (hr 8) fun _ => follows_ite _ follows_fail (follows_succeed _)
+  · cases tryFrom n with
+    | some t => exact follows_succeed t
+    | none => exact follows_fail
+
+end Follows
+
+/-- With either library, a byte slice reads `k` bytes as `Array.decodeBytes?` does. -/
+theorem sliceReader_readsAs {ε : Type} (io : Io) (unexpectedEof : ε) (k : Nat) :
+    ReadsAs id (sliceReader io unexpectedEof k) (Array.decodeBytes? k) where
+  ok := by
+    intro bs a rest h
+    obtain ⟨s', hs, hb⟩ := (Array.Model.readsAs_readExact io k).ok bs a rest h
+    exact ⟨s', by simp [sliceReader, hs], hb⟩
+  error := by
+    intro bs h
+    obtain ⟨e, s', hs⟩ := (Array.Model.readsAs_readExact io k).error bs h
+    exact ⟨unexpectedEof, s', by simp [sliceReader, hs]⟩
+
+/-- The writer appends: in every state, `write_all` succeeds and adds its bytes to the end of
+the bytes `written s` that the writer holds. A `Vec<u8>` is such a writer. -/
+def Appends {σ ε : Type} (written : σ → List UInt8) (writeAll : WriteAll σ ε) : Prop :=
+  ∀ buf s, ∃ s', writeAll buf s = (.ok (), s') ∧ written s' = written s ++ buf
+
+/-- A `Vec<u8>` appends. -/
+theorem appends_vecWriter {ε : Type} : Appends id (vecWriter (ε := ε)) :=
+  fun _ _ => ⟨_, rfl, rfl⟩
+
+/-- On a writer that appends, `writeUnbounded` succeeds and leaves what
+`CompactSize.Model.writeUnbounded` leaves. -/
+private theorem Count.writeUnbounded_follows {σ ε : Type} {written : σ → List UInt8}
+    {writeAll : WriteAll σ ε} (happ : Appends written writeAll) (value : UInt64) (s : σ) :
+    ∃ s', Count.writeUnbounded writeAll value s = (.ok (), s') ∧
+      CompactSize.Model.writeUnbounded value (written s) = .ok ((), written s') := by
+  unfold Count.writeUnbounded CompactSize.Model.writeUnbounded
+  -- One call of `write_all`.
+  have one (buf : List UInt8) : ∃ s', writeAll buf s = (.ok (), s') ∧
+      CompactSize.Model.writeAll buf (written s) = .ok ((), written s') := by
+    obtain ⟨s', h, hw⟩ := happ buf s
+    exact ⟨s', h, by rw [hw]; rfl⟩
+  -- Two calls: the marker byte, then the number.
+  have two (marker : UInt8) (buf : List UInt8) :
+      ∃ s', andThen (writeAll [marker]) (fun _ => writeAll buf) s = (.ok (), s') ∧
+        (CompactSize.Model.writeAll [marker] >>= fun _ => CompactSize.Model.writeAll buf)
+          (written s) = .ok ((), written s') := by
+    obtain ⟨s₁, h₁, hw₁⟩ := happ [marker] s
+    obtain ⟨s₂, h₂, hw₂⟩ := happ buf s₁
+    refine ⟨s₂, by simp [andThen, h₁, h₂], ?_⟩
+    rw [CompactSize.Model.run_bind, hw₂, hw₁]
+    rfl
+  split
+  · exact one _
+  · split
+    · exact two _ _
+    · split
+      · exact two _ _
+      · exact two _ _
+
+/-- **A count above the limit is refused before anything is written**, for a `usize` of at
+most 64 bits and any writer: `write` fails with `invalidInput` and the writer's state is as it
+was. -/
+theorem Count.write_of_gt {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat}
+    (hw : w ≤ 64) (size : Fin (2^w)) (hgt : CompactSize.MAX_COMPACT_SIZE < size.val) (s : σ) :
+    Count.write writeAll invalidInput size s = (.error invalidInput, s) := by
+  have hlt : size.val < 2^64 :=
+    Nat.lt_of_lt_of_le size.isLt (Nat.pow_le_pow_right (by decide) hw)
+  have hcast : (UInt64.ofNat size.val).toNat = size.val := by
+    simp [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+  have hcond : UInt64.ofNat size.val > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hcast]
+    simpa [CompactSize.Model.MAX_COMPACT_SIZE, CompactSize.MAX_COMPACT_SIZE] using hgt
+  simp [Count.write, hcond, fail]
+
+/-- Calls on a `Vec<u8>` add every piece in order. -/
+private theorem tryForEach_vecWriter {ε : Type} (pieces : List (List UInt8)) (out : List UInt8) :
+    Array.Model.tryForEach (vecWriter (ε := ε)) pieces out = (.ok (), out ++ pieces.flatten) := by
+  induction pieces generalizing out with
+  | nil => simp [Array.Model.tryForEach]
+  | cons p ps ih => simp [Array.Model.tryForEach, vecWriter, ih]
+
+/-- **What the count's writer gives to `write_all`.** For a `usize` of at most 64 bits and a
+count within the limit, there are at most two pieces, which joined are the count's bytes, and
+on every writer `write` is `write_all` on each piece in turn, stopping at the first failure.
+So a writer on which those calls succeed has been given the count's bytes, and a failed write
+of the count is the first of those calls to fail. -/
+theorem Count.write_eq_pieces {w : Nat} (hw : w ≤ 64) (size : Fin (2^w)) {enc : List UInt8}
+    (h : CompactSize.encodeBounded? size.val = some enc) :
+    ∃ pieces : List (List UInt8), pieces.flatten = enc ∧ pieces.length ≤ 2 ∧
+      ∀ {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε),
+        Count.write writeAll invalidInput size = Array.Model.tryForEach writeAll pieces := by
+  -- One `write_all`, or two in turn, are `tryForEach` on one piece or two.
+  have one {σ ε : Type} (writeAll : WriteAll σ ε) (p : List UInt8) :
+      writeAll p = Array.Model.tryForEach writeAll [p] := by
+    funext s
+    simp only [Array.Model.tryForEach]
+    cases writeAll p s with
+    | mk y s₁ => cases y <;> rfl
+  have two {σ ε : Type} (writeAll : WriteAll σ ε) (p q : List UInt8) :
+      andThen (writeAll p) (fun _ => writeAll q) = Array.Model.tryForEach writeAll [p, q] := by
+    funext s
+    simp only [Array.Model.tryForEach, andThen]
+    cases writeAll p s with
+    | mk y s₁ =>
+      cases y with
+      | error e => rfl
+      | ok u =>
+        cases hq : writeAll q s₁ with
+        | mk z s₂ => cases z <;> simp [hq]
+  -- The count is within the limit, so `write` is `writeUnbounded` on the count as 64 bits.
+  have hle : size.val ≤ CompactSize.MAX_COMPACT_SIZE := by
+    by_cases hle : size.val ≤ CompactSize.MAX_COMPACT_SIZE
+    · exact hle
+    · simp [CompactSize.encodeBounded?, hle] at h
+  have hlt : size.val < 2^64 :=
+    Nat.lt_of_lt_of_le size.isLt (Nat.pow_le_pow_right (by decide) hw)
+  have hcast : (UInt64.ofNat size.val).toNat = size.val := by
+    simp [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+  have hnot : ¬ UInt64.ofNat size.val > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hcast]
+    simpa [CompactSize.Model.MAX_COMPACT_SIZE, CompactSize.MAX_COMPACT_SIZE] using hle
+  have hwrite {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) :
+      Count.write writeAll invalidInput size =
+        Count.writeUnbounded writeAll (UInt64.ofNat size.val) := by
+    simp [Count.write, hnot]
+  -- The pieces, whichever row of the encoding the count is in.
+  have hpieces : ∃ pieces : List (List UInt8), pieces.length ≤ 2 ∧
+      ∀ {σ ε : Type} (writeAll : WriteAll σ ε),
+        Count.writeUnbounded writeAll (UInt64.ofNat size.val) =
+          Array.Model.tryForEach writeAll pieces := by
+    unfold Count.writeUnbounded
+    split
+    · exact ⟨[_], by simp, fun writeAll => one writeAll _⟩
+    · split
+      · exact ⟨[_, _], by simp, fun writeAll => two writeAll _ _⟩
+      · split
+        · exact ⟨[_, _], by simp, fun writeAll => two writeAll _ _⟩
+        · exact ⟨[_, _], by simp, fun writeAll => two writeAll _ _⟩
+  obtain ⟨pieces, hlen, hp⟩ := hpieces
+  refine ⟨pieces, ?_, hlen, fun writeAll invalidInput => by rw [hwrite, hp]⟩
+  -- On a `Vec` the pieces are appended, and `CompactSize.Model.write` says what is appended.
+  obtain ⟨s', hs, hm⟩ := Count.writeUnbounded_follows (appends_vecWriter (ε := Unit))
+    (UInt64.ofNat size.val) []
+  rw [hp, tryForEach_vecWriter] at hs
+  have hmw := CompactSize.Model.write_eq_encodeBounded? (UInt64.ofNat size.val) []
+  rw [hcast, h] at hmw
+  simp only [CompactSize.Model.write, hnot, ↓reduceIte] at hmw
+  simp only [id] at hm
+  rw [hm] at hmw
+  simp only [Prod.mk.injEq, true_and, List.nil_append] at hs
+  rw [hs]
+  simpa using hmw
+
+/-- **The count's `write` is `encodeBounded?`**, for a `usize` of at most 64 bits and a writer
+that appends: it adds what `encodeBounded?` gives, and refuses with `invalidInput`, nothing
+written, exactly the counts `encodeBounded?` refuses. -/
+theorem Count.write_eq {σ ε : Type} {written : σ → List UInt8} {writeAll : WriteAll σ ε}
+    {invalidInput : ε} {w : Nat} (hw : w ≤ 64) (happ : Appends written writeAll)
+    (size : Fin (2^w)) (s : σ) :
+    match CompactSize.encodeBounded? size.val with
+    | some enc => ∃ s', Count.write writeAll invalidInput size s = (.ok (), s') ∧
+        written s' = written s ++ enc
+    | none => Count.write writeAll invalidInput size s = (.error invalidInput, s) := by
+  have hlt : size.val < 2^64 :=
+    Nat.lt_of_lt_of_le size.isLt (Nat.pow_le_pow_right (by decide) hw)
+  have hcast : (UInt64.ofNat size.val).toNat = size.val := by
+    simp [UInt64.toNat_ofNat', Nat.mod_eq_of_lt hlt]
+  have hcond : UInt64.ofNat size.val > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 ↔
+      ¬ size.val ≤ CompactSize.MAX_COMPACT_SIZE := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt, hcast]
+    simp [CompactSize.Model.MAX_COMPACT_SIZE, CompactSize.MAX_COMPACT_SIZE]
+  have hm := CompactSize.Model.write_eq_encodeBounded? (UInt64.ofNat size.val) (written s)
+  rw [hcast] at hm
+  unfold Count.write
+  by_cases hle : size.val ≤ CompactSize.MAX_COMPACT_SIZE
+  · have hnot : ¬ UInt64.ofNat size.val > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 := by
+      rw [hcond]; simpa using hle
+    obtain ⟨s', hs, hf⟩ := Count.writeUnbounded_follows happ (UInt64.ofNat size.val) s
+    simp only [CompactSize.encodeBounded?, hle, ↓reduceDIte, hnot, ↓reduceIte] at hm ⊢
+    refine ⟨s', hs, ?_⟩
+    simp only [CompactSize.Model.write, hnot, ↓reduceIte, hf] at hm
+    simpa using hm
+  · have hgt : UInt64.ofNat size.val > CompactSize.Model.MAX_COMPACT_SIZE.toUInt64 :=
+      hcond.mpr hle
+    simp [CompactSize.encodeBounded?, hle, hgt, fail]
+
+end Zcash.Encoding.Vector.Model
