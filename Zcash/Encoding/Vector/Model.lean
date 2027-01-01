@@ -926,4 +926,274 @@ theorem readChunks_eq_error_of_le {count : Nat} (hcount : 4096 ≤ count) {s s' 
 
 end ReadBytes
 
+/-! ## The writers -/
+
+/-- `Vector::write_sized`, `src/lib.rs:252-262`, for a `usize` of `w` bits. The iterator is
+given as the length `len` that its `len()` reports and the `items` it yields, kept apart: the
+Rust writes the first as the count and then the second, and does not compare them. -/
+def writeSized {σ ε α : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat}
+    (len : Fin (2^w)) (items : List α) (func : α → Step σ ε Unit) : Step σ ε Unit :=
+  andThen (Count.write writeAll invalidInput len) fun _ => Array.Model.tryForEach func items
+
+/-- `Vector::write`, `src/lib.rs:228-233`: `write_sized` on the slice's iterator, whose `len()`
+is the number of items. `hlen` holds of every slice: its length is a `usize`. -/
+def write {σ ε α : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat}
+    (items : List α) (hlen : items.length < 2^w) (func : α → Step σ ε Unit) : Step σ ε Unit :=
+  writeSized writeAll invalidInput ⟨items.length, hlen⟩ items func
+
+/-- `Vector::write_nonempty`, `src/lib.rs:237-247`. A `NonEmpty` is a `head` and a `tail`; its
+`len()` is `tail.len() + 1` and its iterator yields the head, then the tail
+(`nonempty` 0.11.0, `src/lib.rs:333-335`, `:417-422`, `:176-185`). -/
+def writeNonempty {σ ε α : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat}
+    (head : α) (tail : List α) (hlen : tail.length + 1 < 2^w) (func : α → Step σ ε Unit) :
+    Step σ ε Unit :=
+  andThen (Count.write writeAll invalidInput ⟨tail.length + 1, hlen⟩) fun _ =>
+    Array.Model.tryForEach func (head :: tail)
+
+/-- `Vector::write_bytes`, `src/lib.rs:269-272`: the count, then one `write_all` of the bytes. -/
+def writeBytes {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε) {w : Nat}
+    (bytes : List UInt8) (hlen : bytes.length < 2^w) : Step σ ε Unit :=
+  andThen (Count.write writeAll invalidInput ⟨bytes.length, hlen⟩) fun _ => writeAll bytes
+
+/-! ## The writers against `encode?` -/
+
+section Writers
+variable {σ ε α : Type} {written : σ → List UInt8} {writeAll : WriteAll σ ε} {invalidInput : ε}
+
+/-- `write` passes the slice's length and items to `write_sized`. -/
+theorem write_eq_writeSized {w : Nat} (items : List α) (hlen : items.length < 2^w)
+    (func : α → Step σ ε Unit) :
+    write writeAll invalidInput items hlen func =
+      writeSized writeAll invalidInput ⟨items.length, hlen⟩ items func := rfl
+
+/-- `write_nonempty` is `write_sized` with the true length of the head and the tail. -/
+theorem writeNonempty_eq_writeSized {w : Nat} (head : α) (tail : List α)
+    (hlen : tail.length + 1 < 2^w) (func : α → Step σ ε Unit) :
+    writeNonempty writeAll invalidInput head tail hlen func =
+      writeSized writeAll invalidInput ⟨(head :: tail).length, hlen⟩ (head :: tail) func := rfl
+
+/-- Calls of `func` that each succeed and append their item's bytes append them all in order. -/
+private theorem tryForEach_eq_ok {func : α → Step σ ε Unit} {encodeItem : α → List UInt8}
+    (hfunc : ∀ a s, ∃ s', func a s = (.ok (), s') ∧ written s' = written s ++ encodeItem a)
+    (items : List α) (s : σ) :
+    ∃ s', Array.Model.tryForEach func items s = (.ok (), s') ∧
+      written s' = written s ++ items.flatMap encodeItem := by
+  induction items generalizing s with
+  | nil => exact ⟨s, by simp [Array.Model.tryForEach], by simp⟩
+  | cons a as ih =>
+    obtain ⟨s₁, hf, hw₁⟩ := hfunc a s
+    obtain ⟨s₂, ht, hw₂⟩ := ih s₁
+    exact ⟨s₂, by simp [Array.Model.tryForEach, hf, ht], by simp [hw₂, hw₁]⟩
+
+/-- Calls over two lists in turn are the calls over the first, then over the second. -/
+private theorem tryForEach_append {β : Type} (f : β → Step σ ε Unit) (xs ys : List β) :
+    Array.Model.tryForEach f (xs ++ ys) =
+      andThen (Array.Model.tryForEach f xs) fun _ => Array.Model.tryForEach f ys := by
+  funext s
+  induction xs generalizing s with
+  | nil => simp [Array.Model.tryForEach, andThen]
+  | cons x xs ih =>
+    simp only [List.cons_append, Array.Model.tryForEach, andThen]
+    cases hx : f x s with
+    | mk y s₁ =>
+      cases y with
+      | error e => rfl
+      | ok u => simpa [andThen] using ih s₁
+
+/-- **What `write_bytes` gives to `write_all`.** For a `usize` of at most 64 bits and a list
+within the limit, on every writer `write_bytes` is `write_all` on the count's pieces and then
+on the bytes, in turn, stopping at the first failure. Joined, they are what `encodeBytes?`
+gives. -/
+theorem writeBytes_eq_pieces {w : Nat} (hw : w ≤ 64) (bytes : List UInt8)
+    (hlen : bytes.length < 2^w) {enc : List UInt8} (h : encodeBytes? bytes = some enc) :
+    ∃ pieces : List (List UInt8), pieces.flatten = enc ∧ pieces.length ≤ 3 ∧
+      ∀ {σ ε : Type} (writeAll : WriteAll σ ε) (invalidInput : ε),
+        writeBytes writeAll invalidInput bytes hlen = Array.Model.tryForEach writeAll pieces := by
+  unfold encodeBytes? at h
+  cases hc : CompactSize.encodeBounded? bytes.length with
+  | none => simp [hc] at h
+  | some count =>
+    obtain ⟨pieces, hflat, hl, hp⟩ :=
+      Count.write_eq_pieces hw (⟨bytes.length, hlen⟩ : Fin (2^w)) hc
+    refine ⟨pieces ++ [bytes], ?_, by simp only [List.length_append, List.length_singleton]; omega,
+      fun writeAll invalidInput => ?_⟩
+    · simp only [hc, Option.map_some, Option.some.injEq] at h
+      simp [hflat, h]
+    · rw [tryForEach_append, ← hp writeAll invalidInput]
+      funext s
+      simp only [writeBytes, andThen, Array.Model.tryForEach]
+      cases Count.write writeAll invalidInput (⟨bytes.length, hlen⟩ : Fin (2^w)) s with
+      | mk y s₁ =>
+        cases y with
+        | error e => rfl
+        | ok u =>
+          cases hb : writeAll bytes s₁ with
+          | mk z s₂ => cases z <;> simp [hb]
+
+/-- **What `write_sized` gives to `write_all`**, for an item function that only writes: one that
+is `write_all` on the pieces `itemPieces` of its item, in turn. For a `usize` of at most 64 bits
+and a reported length within the limit, `write_sized` is `write_all` on the count's pieces and
+then on every item's pieces, in turn, stopping at the first failure, whatever the writer. -/
+theorem writeSized_eq_pieces {w : Nat} (hw : w ≤ 64) (len : Fin (2^w)) {count : List UInt8}
+    (h : CompactSize.encodeBounded? len.val = some count) (itemPieces : α → List (List UInt8))
+    {func : α → Step σ ε Unit}
+    (hfunc : ∀ a, func a = Array.Model.tryForEach writeAll (itemPieces a)) (items : List α) :
+    ∃ pieces : List (List UInt8), pieces.flatten = count ∧ pieces.length ≤ 2 ∧
+      writeSized writeAll invalidInput len items func =
+        Array.Model.tryForEach writeAll (pieces ++ items.flatMap itemPieces) := by
+  obtain ⟨pieces, hflat, hl, hp⟩ := Count.write_eq_pieces hw len h
+  refine ⟨pieces, hflat, hl, ?_⟩
+  have hitems : Array.Model.tryForEach func items =
+      Array.Model.tryForEach writeAll (items.flatMap itemPieces) := by
+    induction items with
+    | nil => rfl
+    | cons a as ih =>
+      rw [List.flatMap_cons, tryForEach_append, ← ih, ← hfunc a]
+      funext s
+      simp only [Array.Model.tryForEach, andThen]
+      cases func a s with
+      | mk y s₁ => cases y <;> rfl
+  rw [tryForEach_append, ← hp writeAll invalidInput, ← hitems]
+  rfl
+
+/-- **What `write_sized` writes.** For a `usize` of at most 64 bits, a writer that appends, and
+a `func` that succeeds and appends `encodeItem` of its item: a reported length within
+`MAX_COMPACT_SIZE` is written as the count, followed by every item yielded, whether or not the
+two agree. A reported length above the limit is refused (`writeSized_of_gt`). -/
+theorem writeSized_eq {w : Nat} (hw : w ≤ 64) (happ : Appends written writeAll)
+    {func : α → Step σ ε Unit} {encodeItem : α → List UInt8}
+    (hfunc : ∀ a s, ∃ s', func a s = (.ok (), s') ∧ written s' = written s ++ encodeItem a)
+    (len : Fin (2^w)) (items : List α) (s : σ) :
+    match CompactSize.encodeBounded? len.val with
+    | some count => ∃ s', writeSized writeAll invalidInput len items func s = (.ok (), s') ∧
+        written s' = written s ++ count ++ items.flatMap encodeItem
+    | none => writeSized writeAll invalidInput len items func s = (.error invalidInput, s) := by
+  have hc := Count.write_eq (invalidInput := invalidInput) hw happ len s
+  cases he : CompactSize.encodeBounded? len.val with
+  | none =>
+    rw [he] at hc
+    simp [writeSized, andThen, hc]
+  | some count =>
+    rw [he] at hc
+    obtain ⟨s₁, hc, hw₁⟩ := hc
+    obtain ⟨s₂, ht, hw₂⟩ := tryForEach_eq_ok hfunc items s₁
+    exact ⟨s₂, by simp [writeSized, andThen, hc, ht], by rw [hw₂, hw₁]⟩
+
+/-- **`write` is `encode?`**, under the conditions of `writeSized_eq`: it appends what
+`encode?` gives for the items, and refuses with `invalidInput`, nothing written, exactly the
+lists `encode?` refuses. So does `write_sized` when the reported length is the number of items,
+and `write_nonempty`. -/
+theorem write_eq_encode? {w : Nat} (hw : w ≤ 64) (happ : Appends written writeAll)
+    {func : α → Step σ ε Unit} {encodeItem : α → List UInt8}
+    (hfunc : ∀ a s, ∃ s', func a s = (.ok (), s') ∧ written s' = written s ++ encodeItem a)
+    (items : List α) (hlen : items.length < 2^w) (s : σ) :
+    match encode? (fun item => some (encodeItem item)) items with
+    | some enc => ∃ s', write writeAll invalidInput items hlen func s = (.ok (), s') ∧
+        written s' = written s ++ enc
+    | none => write writeAll invalidInput items hlen func s = (.error invalidInput, s) := by
+  have h := writeSized_eq (invalidInput := invalidInput) hw happ hfunc ⟨items.length, hlen⟩
+    items s
+  rw [encode?_eq_map_flatMap, write_eq_writeSized]
+  cases he : CompactSize.encodeBounded? items.length with
+  | none => simpa [he] using h
+  | some count => simpa [he, List.append_assoc] using h
+
+/-- **A reported length that is not the number of items does not write those items' list.**
+What `write_sized` writes for a reported length `len` within the limit, the count and then the
+items, is what `encode?` gives for the items exactly when `len` is the number of items. The
+bytes may still be another list's: a length of 2 before one item of two bytes is the encoding
+of two items of one byte. -/
+theorem count_append_eq_encode?_iff (encodeItem : α → List UInt8) (len : Nat) (items : List α)
+    (hle : len ≤ CompactSize.MAX_COMPACT_SIZE) :
+    (CompactSize.encodeBounded? len).map (· ++ items.flatMap encodeItem) =
+        encode? (fun item => some (encodeItem item)) items ↔ len = items.length := by
+  constructor
+  · intro h
+    rw [encode?_eq_map_flatMap] at h
+    have hlt : len < 2^64 := by simp only [CompactSize.MAX_COMPACT_SIZE] at hle; omega
+    by_cases hn : items.length ≤ CompactSize.MAX_COMPACT_SIZE
+    · have hnlt : items.length < 2^64 := by
+        simp only [CompactSize.MAX_COMPACT_SIZE] at hn; omega
+      simp only [CompactSize.encodeBounded?, hle, hn, ↓reduceDIte, Option.map_some,
+        Option.some.injEq, List.append_cancel_right_eq] at h
+      -- The two counts have the same bytes, so they are read back as the same number.
+      have h₁ := CompactSize.decode?_encode_append ⟨len, hlt⟩ []
+      have h₂ := CompactSize.decode?_encode_append ⟨items.length, hnlt⟩ []
+      rw [h, h₂] at h₁
+      simpa using congrArg (fun p => p.map fun q => q.1.val) h₁.symm
+    · simp [CompactSize.encodeBounded?, hle, hn] at h
+  · rintro rfl
+    rw [encode?_eq_map_flatMap]
+
+/-- **A length above the limit is refused before anything is written**, for a `usize` of at
+most 64 bits, any writer and any `func`: `write_sized` fails with `invalidInput`, the writer's
+state is as it was, and `func` is not called. -/
+theorem writeSized_of_gt {w : Nat} (hw : w ≤ 64) (len : Fin (2^w))
+    (hgt : CompactSize.MAX_COMPACT_SIZE < len.val) (items : List α) (func : α → Step σ ε Unit)
+    (s : σ) : writeSized writeAll invalidInput len items func s = (.error invalidInput, s) := by
+  simp [writeSized, andThen, Count.write_of_gt writeAll invalidInput hw len hgt s]
+
+/-- **A list of bytes above the limit is refused before anything is written**, for a `usize` of
+at most 64 bits and any writer. -/
+theorem writeBytes_of_gt {w : Nat} (hw : w ≤ 64) (bytes : List UInt8)
+    (hlen : bytes.length < 2^w) (hgt : CompactSize.MAX_COMPACT_SIZE < bytes.length) (s : σ) :
+    writeBytes writeAll invalidInput bytes hlen s = (.error invalidInput, s) := by
+  simp [writeBytes, andThen, Count.write_of_gt writeAll invalidInput hw ⟨bytes.length, hlen⟩ hgt s]
+
+/-- **A failed `write_sized`.** Either writing the count failed, or the count was written and
+a call of `func` failed: `write_sized` returns that error and the state it left, with the count
+and the earlier items already given to the writer. Nothing is assumed about the writer or
+`func`. `Array.Model.write_eq_error` says which item it was. -/
+theorem writeSized_eq_error {w : Nat} {len : Fin (2^w)} {items : List α}
+    {func : α → Step σ ε Unit} {s s' : σ} {e : ε}
+    (h : writeSized writeAll invalidInput len items func s = (.error e, s')) :
+    Count.write writeAll invalidInput len s = (.error e, s') ∨
+      ∃ s₁, Count.write writeAll invalidInput len s = (.ok (), s₁) ∧
+        Array.Model.write items func s₁ = (.error e, s') := by
+  unfold writeSized andThen at h
+  cases hc : Count.write writeAll invalidInput len s with
+  | mk y s₁ =>
+    rw [hc] at h
+    cases y with
+    | error e₁ => exact .inl (by simpa using h)
+    | ok u => exact .inr ⟨s₁, rfl, by simpa [Array.Model.write] using h⟩
+
+/-- **`write_bytes` is `encodeBytes?`**, for a `usize` of at most 64 bits and a writer that
+appends: it appends what `encodeBytes?` gives, and refuses with `invalidInput`, nothing
+written, exactly the lists `encodeBytes?` refuses. -/
+theorem writeBytes_eq_encodeBytes? {w : Nat} (hw : w ≤ 64) (happ : Appends written writeAll)
+    (bytes : List UInt8) (hlen : bytes.length < 2^w) (s : σ) :
+    match encodeBytes? bytes with
+    | some enc => ∃ s', writeBytes writeAll invalidInput bytes hlen s = (.ok (), s') ∧
+        written s' = written s ++ enc
+    | none => writeBytes writeAll invalidInput bytes hlen s = (.error invalidInput, s) := by
+  have hc := Count.write_eq (invalidInput := invalidInput) hw happ ⟨bytes.length, hlen⟩ s
+  unfold encodeBytes?
+  cases he : CompactSize.encodeBounded? bytes.length with
+  | none =>
+    simp only [he] at hc
+    simp [writeBytes, andThen, hc]
+  | some count =>
+    simp only [he] at hc
+    obtain ⟨s₁, hc, hw₁⟩ := hc
+    obtain ⟨s₂, hb, hw₂⟩ := happ bytes s₁
+    exact ⟨s₂, by simp [writeBytes, andThen, hc, hb], by rw [hw₂, hw₁, List.append_assoc]⟩
+
+/-- **A failed `write_bytes`.** Either writing the count failed, or the count was written and
+the one `write_all` of the bytes failed. Nothing is assumed about the writer. -/
+theorem writeBytes_eq_error {w : Nat} {bytes : List UInt8} {hlen : bytes.length < 2^w}
+    {s s' : σ} {e : ε} (h : writeBytes writeAll invalidInput bytes hlen s = (.error e, s')) :
+    Count.write writeAll invalidInput (⟨bytes.length, hlen⟩ : Fin (2^w)) s = (.error e, s') ∨
+      ∃ s₁, Count.write writeAll invalidInput (⟨bytes.length, hlen⟩ : Fin (2^w)) s
+          = (.ok (), s₁) ∧ writeAll bytes s₁ = (.error e, s') := by
+  unfold writeBytes andThen at h
+  cases hc : Count.write writeAll invalidInput (⟨bytes.length, hlen⟩ : Fin (2^w)) s with
+  | mk y s₁ =>
+    rw [hc] at h
+    cases y with
+    | error e₁ => exact .inl (by simpa using h)
+    | ok u => exact .inr ⟨s₁, rfl, by simpa using h⟩
+
+end Writers
+
 end Zcash.Encoding.Vector.Model
