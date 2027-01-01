@@ -5,16 +5,87 @@ import Zcash.Encoding.Array.Model
 /-!
 # A model of Vector in `zcash_encoding` 0.5.1
 
-A hand transcription of the `Vector` functions, with proofs that the transcription meets the
-statements in `Zcash.Encoding.Vector`.
+A hand transcription of the nine `Vector` functions and of `CompactSize::serialized_size`, with
+proofs that the transcription meets the statements in `Zcash.Encoding.Vector`.
 
 A `Vector` function reads or writes the count and then calls `Array`'s. The count's functions
 are written here a second time, with the reader and the writer as parameters: a reader is its
 `read_exact` and a writer its `write_all`, each a `Step` that keeps its state when it fails.
 So what a failed call leaves can be said, which `Zcash.Encoding.CompactSize.Model` does not
-say. The second copy is proved to agree with the first.
+say. A `usize` has `w` bits. The readers need `26 ≤ w`, so that every count within the limit of
+`2^25` fits it, and the writers and the size functions need `w ≤ 64`, so that the cast of a
+count to 64 bits keeps it. That a size fits the `usize` is proved for `26 ≤ w`.
 
-Taken as given: that the transcription matches the Rust.
+What is proved:
+
+- The count.
+  - `Count.readT_follows`: the second copy of the count's readers gives the value, the bytes
+    left and the refusals of the first, for a reader that holds its bytes: one whose remaining
+    bytes are part of its state and that fails only when too few are left, as a byte slice
+    does and a socket does not. The theorems that equate a read with `decode?` or
+    `decodeBytes?` are for such a reader; the failure theorems and the 4096 bound are for any.
+  - `Count.write_eq_pieces`: on every writer, writing a count within the limit is `write_all`
+    on at most two pieces in turn, which joined are `CompactSize.encodeBounded?` of the count.
+  - `Count.write_eq`: so on a writer that appends, the count's writer appends them.
+  - `Count.write_of_gt`: on any writer, a count above the limit is refused before anything is
+    written. `writeSized_of_gt` and `writeBytes_of_gt` carry it to the writers.
+- The three readers.
+  - `read_eq_ok_iff`: `read` gives the items and the bytes left exactly when `decode?` does.
+    `readCollectedMut_eq_read` carries it to the two collecting readers.
+  - `read_eq_error`: a failed read is the count's failure or `Array`'s, with the state it left.
+  - `read_calls_le_div`: with `b` bytes after the count and items of at least `k ≥ 1` bytes,
+    the item reader is called at most `b / k + 1` times.
+- `read_bytes`.
+  - `readBytes_eq_ok_iff`: `readBytes` gives the bytes and the bytes left exactly when
+    `decodeBytes?` does.
+  - `readBytes_congr`: no request to the reader is above 4096 bytes.
+  - `readChunks_eq_error_of_le`: for a count of at least 4096, when a request of 4096 bytes
+    fails the loop returns that failure, so a count with too little behind it costs one
+    request of that size.
+  - `readBytes_readsAs`: `readBytes` can be the item reader of `read`, for a list of lists of
+    bytes.
+- The four writers.
+  - `writeBytes_eq_pieces`: on every writer, `write_bytes` is `write_all` on the count's pieces
+    and then the bytes, which joined are what `encodeBytes?` gives.
+  - `writeSized_eq_pieces`: the same for `write_sized`, with every item's pieces after the
+    count's, for an item function that only writes.
+  - `writeSized_eq`: on a writer that appends, with an item function that always succeeds,
+    `write_sized` writes the length its iterator reports, then every item yielded, whether or
+    not the two agree.
+  - `count_append_eq_encode?_iff`: that is what `encode?` gives exactly when they agree.
+  - `write_eq_encode?`: under the same conditions `write` is `encode?`.
+    `writeNonempty_eq_writeSized` carries it to `write_nonempty`.
+    `writeBytes_eq_encodeBytes?`: on a writer that appends, `write_bytes` is `encodeBytes?`.
+  - `writeSized_eq_error` and `writeBytes_eq_error`: a failed write, for any writer.
+- The size functions.
+  - `Count.serializedSize_eq_length_encode`: `serialized_size` is the length of the count's
+    bytes, on every count.
+  - `serializedSizeOfU8Vec_eq_length`: `serialized_size_of_u8_vec` is the length of what
+    `write_bytes` writes, for a list it accepts, and fits the `usize`.
+
+Not proved:
+
+- What a failed read of the count leaves in the reader, and which error a short read returns.
+  The examples show both for a byte slice.
+- That `write` refuses where `encode?` does for an item with no encoding. An item function
+  that refuses is covered only by `writeSized_eq_error`.
+- Anything about a failed write beyond which call failed. A write that fails after the count
+  has left a count followed by too few items, and the examples show one.
+- That the size functions agree with the writers above the limit: they do not. A size is
+  given for a list that the writers refuse.
+- The memory `read_bytes` uses. The buffer and its growth are not in the transcription.
+
+Taken as given: that the transcription matches the Rust, and these conditions on the caller.
+
+- The reader or the writer is lent to the function and to the item function in turn, and
+  nothing else uses it meanwhile.
+- Every call of the reader, the writer and the item function returns. Both libraries retry a
+  call that reports `Interrupted`, without limit.
+- The iterator's `len()` returns. `ExactSizeIterator::len` panics when the iterator's two size
+  bounds differ, and then nothing is written.
+- The iterator yields its items in a fixed order and ends, so they are a list, and it is
+  consumed by the standard `try_for_each`, as for `Array::write`.
+- The collection read is built from the list of items in order, as a `Vec` is.
 -/
 
 namespace Zcash.Encoding.Vector.Model
@@ -1248,5 +1319,128 @@ theorem serializedSizeOfU8Vec_eq_length {w : Nat} (hw26 : 26 ≤ w) (hw : w ≤ 
   simp only [CompactSize.MAX_COMPACT_SIZE] at hle
   simp only [serializedSizeOfU8Vec]
   omega
+
+/-! ## Examples -/
+
+/-- A fixed block `&mut [u8]` as the writer: the bytes written and the room left. When the
+bytes do not fit, `write_all` fails with `writeZero`; `corez` 0.1.1 then has written nothing
+of them (`src/io/impls.rs:108-116`), and the standard library what fits
+(`impl Write for &mut [u8]`). -/
+def blockWriter {ε : Type} (io : Io) (writeZero : ε) : WriteAll (List UInt8 × Nat) ε :=
+  fun buf (written, room) =>
+    if buf.length ≤ room then (.ok (), (written ++ buf, room - buf.length))
+    else (.error writeZero, match io with
+      | .corez => (written, room)
+      | .std => (written ++ buf.take room, 0))
+
+section Examples
+
+/-- The kinds of `io::Error` in the examples. -/
+private inductive Kind where
+  | unexpectedEof
+  | invalidInput
+  | writeZero
+
+/-- An item of one byte, read from a slice. -/
+private def byteItem (io : Io) : Step (List UInt8) Kind (Vector UInt8 1) :=
+  sliceReader io .unexpectedEof 1
+
+/-- An item of one byte, written with one `write_all`. -/
+private def writeByte {σ : Type} (writeAll : WriteAll σ Kind) (b : UInt8) : Step σ Kind Unit :=
+  writeAll [b]
+
+-- A list of two items, with a byte left.
+example (io : Io) : read 64 (sliceReader io .unexpectedEof) .invalidInput (byteItem io)
+    [2, 7, 8, 9] = (.ok [#v[7], #v[8]], [9]) := by cases io <;> (rw [read_eq_countDown]; rfl)
+
+-- A count cut short: the two libraries leave different bytes.
+example : read 64 (sliceReader .corez .unexpectedEof) .invalidInput (byteItem .corez)
+    [253, 1] = (.error .unexpectedEof, [1]) := by rw [read_eq_countDown]; rfl
+example : read 64 (sliceReader .std .unexpectedEof) .invalidInput (byteItem .std)
+    [253, 1] = (.error .unexpectedEof, []) := by rw [read_eq_countDown]; rfl
+
+-- A count read and then refused leaves the bytes after it, with either library.
+example (io : Io) : read 64 (sliceReader io .unexpectedEof) .invalidInput (byteItem io)
+    [253, 5, 0, 9, 9] = (.error .invalidInput, [9, 9]) := by
+  cases io <;> (rw [read_eq_countDown]; rfl)
+example (io : Io) : read 64 (sliceReader io .unexpectedEof) .invalidInput (byteItem io)
+    [254, 1, 0, 0, 2, 9, 9] = (.error .invalidInput, [9, 9]) := by
+  cases io <;> (rw [read_eq_countDown]; rfl)
+
+-- A count of 2^32 in nine bytes is refused, and the bytes after it are left.
+example (io : Io) : read 64 (sliceReader io .unexpectedEof) .invalidInput (byteItem io)
+    [255, 0, 0, 0, 0, 1, 0, 0, 0, 9, 9] = (.error .invalidInput, [9, 9]) := by
+  cases io <;> (rw [read_eq_countDown]; rfl)
+
+-- A count of three with two items after it: the third call fails.
+example : read 64 (sliceReader .corez .unexpectedEof) .invalidInput (byteItem .corez)
+    [3, 7, 8] = (.error .unexpectedEof, []) := by rw [read_eq_countDown]; rfl
+
+-- A list of bytes, with a byte left: the loop makes one request of two bytes.
+example (io : Io) : readBytes 64 (sliceReader io Kind.unexpectedEof) Kind.invalidInput
+    [2, 7, 8, 9] = (.ok [7, 8], [9]) := by
+  have h : Count.readT (sliceReader io Kind.unexpectedEof) Kind.invalidInput
+      (CompactSize.Model.tryFromUnsigned 64) [2, 7, 8, 9] = (.ok 2, [7, 8, 9]) := by
+    cases io <;> rfl
+  have h₁ : readChunks (sliceReader io Kind.unexpectedEof) 2 [] [7, 8, 9] =
+      readChunks (sliceReader io Kind.unexpectedEof) 2 [7, 8] [9] := by
+    rw [readChunks]
+    cases io <;> rfl
+  have h₂ : readChunks (sliceReader io Kind.unexpectedEof) 2 [7, 8] [9] = (.ok [7, 8], [9]) := by
+    rw [readChunks]
+    rfl
+  simp only [readBytes, andThen, h]
+  exact h₁.trans h₂
+
+-- A count of three with two bytes after it: the request for three fails, and the two
+-- libraries leave different bytes.
+example : readBytes 64 (sliceReader .corez Kind.unexpectedEof) Kind.invalidInput
+    [3, 7, 8] = (.error .unexpectedEof, [7, 8]) := by
+  have h : Count.readT (sliceReader .corez Kind.unexpectedEof) Kind.invalidInput
+      (CompactSize.Model.tryFromUnsigned 64) [3, 7, 8] = (.ok 3, [7, 8]) := rfl
+  simp only [readBytes, andThen, h]
+  rw [readChunks]
+  rfl
+example : readBytes 64 (sliceReader .std Kind.unexpectedEof) Kind.invalidInput
+    [3, 7, 8] = (.error .unexpectedEof, []) := by
+  have h : Count.readT (sliceReader .std Kind.unexpectedEof) Kind.invalidInput
+      (CompactSize.Model.tryFromUnsigned 64) [3, 7, 8] = (.ok 3, [7, 8]) := rfl
+  simp only [readBytes, andThen, h]
+  rw [readChunks]
+  rfl
+
+-- A reported length of 3 with two items: the count says 3, and the write succeeds.
+example : writeSized (w := 64) vecWriter Kind.invalidInput 3 [1, 2] (writeByte vecWriter)
+    [] = (.ok (), [3, 1, 2]) := rfl
+
+-- A length above the limit is refused, with nothing written.
+example : writeSized (w := 64) vecWriter Kind.invalidInput 0x02000001 [1, 2]
+    (writeByte vecWriter) [9] = (.error .invalidInput, [9]) := rfl
+
+-- A block with room for the count and two of three items: a count of 3, then two items.
+example (io : Io) : write (w := 64) (blockWriter io .writeZero) Kind.invalidInput
+    [1, 2, 3] (by decide) (writeByte (blockWriter io .writeZero)) ([], 3)
+      = (.error .writeZero, ([3, 1, 2], 0)) := by cases io <;> rfl
+
+-- A count of 253 into a block with room for 2: half a count, and which half is the library's.
+example : Count.write (w := 64) (blockWriter .corez Kind.writeZero) .invalidInput 253
+    ([], 2) = (.error .writeZero, ([253], 1)) := rfl
+example : Count.write (w := 64) (blockWriter .std Kind.writeZero) .invalidInput 253
+    ([], 2) = (.error .writeZero, ([253, 253], 0)) := rfl
+
+-- The size of each count row.
+example : Count.serializedSize (w := 64) 252 = 1 := by decide
+example : Count.serializedSize (w := 64) 253 = 3 := by decide
+example : Count.serializedSize (w := 64) 0x10000 = 5 := by decide
+example : Count.serializedSize (w := 64) 0x100000000 = 9 := by decide
+
+-- A size is given for a count that the writer refuses.
+example : Count.serializedSize (w := 64) 0x02000001 = 5 ∧
+    CompactSize.encodeBounded? 0x02000001 = none := by decide
+
+-- On a 32-bit target the largest count has a size of 5.
+example : Count.serializedSize (w := 32) 0xFFFFFFFF = 5 := by decide
+
+end Examples
 
 end Zcash.Encoding.Vector.Model
