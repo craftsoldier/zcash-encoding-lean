@@ -387,4 +387,282 @@ theorem Count.write_eq {σ ε : Type} {written : σ → List UInt8} {writeAll : 
       hcond.mpr hle
     simp [CompactSize.encodeBounded?, hle, hgt, fail]
 
+/-! ## The three readers -/
+
+/-- `Vector::read_collected_mut`, `src/lib.rs:214-223`: the count as a `usize` of `w` bits, then
+`Array::read_collected_mut`. `build` makes the collection from the list of items. -/
+def readCollectedMut {σ ε α β : Type} (w : Nat) (build : List α → β) (readExact : ReadExact σ ε)
+    (invalidInput : ε) (func : Step σ ε α) : Step σ ε β :=
+  andThen (Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w)) fun count =>
+    Array.Model.readCollectedMut build count func
+
+/-- `Vector::read_collected`, `src/lib.rs:205-210`. -/
+def readCollected {σ ε α β : Type} (w : Nat) (build : List α → β) (readExact : ReadExact σ ε)
+    (invalidInput : ε) (func : Step σ ε α) : Step σ ε β :=
+  readCollectedMut w build readExact invalidInput func
+
+/-- `Vector::read`, `src/lib.rs:176-181`: the collection is the `Vec` of items. -/
+def read {σ ε α : Type} (w : Nat) (readExact : ReadExact σ ε) (invalidInput : ε)
+    (func : Step σ ε α) : Step σ ε (List α) :=
+  readCollected w id readExact invalidInput func
+
+/-! ## The readers against `decode?` -/
+
+section Readers
+variable {σ ε α β : Type} {bytes : σ → List UInt8} {readExact : ReadExact σ ε}
+  {invalidInput : ε}
+
+/-- The count is read as `CompactSize.decodeBoundedAs?` reads it, by any reader that reads `k`
+bytes as `Array.decodeBytes?` does. -/
+theorem Count.readT_readsAs (w : Nat)
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k)) :
+    ReadsAs bytes (Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w))
+      (CompactSize.decodeBoundedAs? w) := by
+  have hf := Count.readT_follows (invalidInput := invalidInput) hread
+    (CompactSize.Model.tryFromUnsigned w)
+  have hm := fun s => CompactSize.Model.readT_eq_decodeBoundedAs? w (bytes s)
+  constructor
+  · intro s n rest hd
+    have hs := hf s
+    have hms := hm s
+    rw [hd] at hms
+    cases hr : CompactSize.Model.readT (CompactSize.Model.tryFromUnsigned w) (bytes s) with
+    | error e => rw [hr] at hms; simp [Except.toOption] at hms
+    | ok p =>
+      obtain ⟨m, r⟩ := p
+      rw [hr] at hms hs
+      simp only [Except.toOption, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hms
+      obtain ⟨hv, rfl⟩ := hms
+      obtain rfl : m = n := Fin.ext hv
+      exact hs
+  · intro s hd
+    have hs := hf s
+    have hms := hm s
+    rw [hd] at hms
+    cases hr : CompactSize.Model.readT (CompactSize.Model.tryFromUnsigned w) (bytes s) with
+    | ok p => rw [hr] at hms; simp [Except.toOption] at hms
+    | error e =>
+      rw [hr] at hs
+      obtain ⟨e', s', h, _⟩ := hs
+      exact ⟨e', s', h⟩
+
+/-- `read_collected` passes its arguments to `read_collected_mut`. -/
+theorem readCollected_eq_readCollectedMut (w : Nat) (build : List α → β) (func : Step σ ε α) :
+    readCollected w build readExact invalidInput func =
+      readCollectedMut w build readExact invalidInput func := rfl
+
+/-- `read` passes its arguments to `read_collected`, for the `Vec` of items. -/
+theorem read_eq_readCollected (w : Nat) (func : Step σ ε α) :
+    read w readExact invalidInput func = readCollected w id readExact invalidInput func := rfl
+
+/-- **`read_collected_mut` is `read`, then `build`.** What is proved of `read` holds of the two
+collecting readers, for the list that the collection is built from. -/
+theorem readCollectedMut_eq_read (w : Nat) (build : List α → β) (func : Step σ ε α) (s : σ) :
+    readCollectedMut w build readExact invalidInput func s =
+      match read w readExact invalidInput func s with
+      | (.ok items, s') => (.ok (build items), s')
+      | (.error e, s') => (.error e, s') := by
+  simp only [read, readCollected, readCollectedMut, andThen]
+  cases Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s with
+  | mk y s₁ =>
+    cases y with
+    | error e => rfl
+    | ok count =>
+      simp only [Array.Model.readCollectedMut_eq_read build count func s₁]
+      rfl
+
+/-- `read` is the count, then `Array`'s `read` with that count. -/
+theorem read_eq_andThen (w : Nat) (func : Step σ ε α) :
+    read w readExact invalidInput func =
+      andThen (Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w))
+        fun count => Array.Model.read count func := rfl
+
+/-- `read` is the count, then that many calls of `func` in turn, stopping at the first failure. -/
+theorem read_eq_countDown (w : Nat) (func : Step σ ε α) (s : σ) :
+    read w readExact invalidInput func s =
+      match Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s with
+      | (.ok count, s₁) => Array.Model.countDown func count.val s₁
+      | (.error e, s₁) => (.error e, s₁) := by
+  rw [read_eq_andThen]
+  unfold andThen
+  cases Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s with
+  | mk y s₁ =>
+    cases y with
+    | error e => rfl
+    | ok count =>
+      simp only [Array.Model.read, Array.Model.readCollected,
+        Array.Model.readCollectedMut_eq_countDown]
+      cases Array.Model.countDown func count.val s₁ with
+      | mk z s₂ => cases z <;> rfl
+
+/-- A count read as a `usize` is the count that `decodeBounded?` reads. -/
+private theorem decodeBounded?_of_decodeBoundedAs? {w : Nat} {bs r : List UInt8} {n : Fin (2^w)}
+    (ha : CompactSize.decodeBoundedAs? w bs = some (n, r)) :
+    ∃ m, CompactSize.decodeBounded? bs = some (m, r) ∧ m.val = n.val := by
+  unfold CompactSize.decodeBoundedAs? at ha
+  split at ha
+  · rename_i m r' hm
+    split at ha
+    · simp only [Option.some.injEq, Prod.mk.injEq] at ha
+      obtain ⟨rfl, rfl⟩ := ha
+      exact ⟨m, hm, rfl⟩
+    · simp at ha
+  · simp at ha
+
+/-- **`read` is `decode?`.** For a `usize` of at least 26 bits, `read` gives `items` and leaves
+the bytes `rest` exactly when `decode?` gives those items and `rest`, provided the reader reads
+`k` bytes as `Array.decodeBytes?` does and `func` reads one item as `decodeItem?` does. -/
+theorem read_eq_ok_iff {w : Nat} (hw : 26 ≤ w) {func : Step σ ε α}
+    {decodeItem? : List UInt8 → Option (α × List UInt8)}
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k))
+    (h : ReadsAs bytes func decodeItem?) (s : σ) (items : List α) (rest : List UInt8) :
+    (∃ s', read w readExact invalidInput func s = (.ok items, s') ∧ bytes s' = rest) ↔
+      decode? decodeItem? (bytes s) = some (items, rest) := by
+  have hcount := Count.readT_readsAs (invalidInput := invalidInput) w hread
+  rw [read_eq_andThen]
+  unfold andThen decode?
+  cases ha : CompactSize.decodeBoundedAs? w (bytes s) with
+  | none =>
+    -- The count is refused: `read` fails, and `decode?` gives nothing.
+    obtain ⟨e, s₁, hc⟩ := hcount.error s ha
+    rw [(CompactSize.decodeBoundedAs?_eq_none_iff hw).mp ha]
+    simp [hc]
+  | some p =>
+    obtain ⟨n, r⟩ := p
+    obtain ⟨s₁, hc, hb⟩ := hcount.ok s n r ha
+    -- `decodeBounded?` reads the same count.
+    have hbounded := decodeBounded?_of_decodeBoundedAs? ha
+    obtain ⟨⟨mv, hmv⟩, hm, hmn⟩ := hbounded
+    simp only at hmn
+    subst hmn
+    have hr := Array.Model.read_eq_ok_iff h n s₁ items rest
+    rw [hb] at hr
+    simp only [hc, hm]
+    constructor
+    · intro hx
+      obtain ⟨v, hv, rfl⟩ := hr.mp hx
+      simp [hv]
+    · intro hx
+      cases hd : Array.decode? decodeItem? n.val r with
+      | none => rw [hd] at hx; simp at hx
+      | some q =>
+        rw [hd] at hx
+        simp only [Option.some.injEq, Prod.mk.injEq] at hx
+        obtain ⟨rfl, rfl⟩ := hx
+        exact hr.mpr ⟨q.1, by rw [hd], rfl⟩
+
+/-- `read` from a byte slice, with either library: the items and the bytes left, exactly when
+`decode?` gives them. -/
+theorem read_sliceReader_eq_ok_iff {w : Nat} (hw : 26 ≤ w) (io : Io) (unexpectedEof : ε)
+    {func : Step (List UInt8) ε α} {decodeItem? : List UInt8 → Option (α × List UInt8)}
+    (h : ReadsAs id func decodeItem?) (bs : List UInt8) (items : List α) (rest : List UInt8) :
+    read w (sliceReader io unexpectedEof) invalidInput func bs = (.ok items, rest) ↔
+      decode? decodeItem? bs = some (items, rest) := by
+  have := read_eq_ok_iff (invalidInput := invalidInput) hw
+    (sliceReader_readsAs io unexpectedEof) h bs items rest
+  simpa using this
+
+/-- **A failed read.** When `read` fails, either reading the count failed, or the count was read
+and `Array`'s `read` with that count failed: `read` returns that error and the state it left.
+Nothing is assumed about the reader or `func`. `Array.Model.read_eq_error` says which call of
+`func` it was. -/
+theorem read_eq_error {w : Nat} {func : Step σ ε α} {s s' : σ} {e : ε}
+    (h : read w readExact invalidInput func s = (.error e, s')) :
+    Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s = (.error e, s') ∨
+      ∃ count s₁,
+        Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s
+          = (.ok count, s₁) ∧
+        Array.Model.read count func s₁ = (.error e, s') := by
+  rw [read_eq_andThen] at h
+  unfold andThen at h
+  cases hc : Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s with
+  | mk y s₁ =>
+    rw [hc] at h
+    cases y with
+    | error e₁ => exact .inl (by simpa using h)
+    | ok count => exact .inr ⟨count, s₁, rfl, by simpa using h⟩
+
+/-- `n` calls of `func` that succeed take at least `n * k` bytes, when each call that succeeds
+takes at least `k`. -/
+theorem length_add_mul_le_of_countDown_eq_ok {func : Step σ ε α} {k : Nat}
+    (hitem : ∀ s a s', func s = (.ok a, s') → (bytes s').length + k ≤ (bytes s).length)
+    {n : Nat} {s s' : σ} {items : List α}
+    (h : Array.Model.countDown func n s = (.ok items, s')) :
+    (bytes s').length + n * k ≤ (bytes s).length := by
+  induction n generalizing s items with
+  | zero =>
+    simp only [Array.Model.countDown, Prod.mk.injEq, Except.ok.injEq] at h
+    obtain ⟨_, rfl⟩ := h
+    omega
+  | succ n ih =>
+    simp only [Array.Model.countDown] at h
+    cases hf : func s with
+    | mk y s₁ =>
+      rw [hf] at h
+      cases y with
+      | error e => simp at h
+      | ok a =>
+        simp only at h
+        cases hc : Array.Model.countDown func n s₁ with
+        | mk z s₂ =>
+          rw [hc] at h
+          cases z with
+          | error e => simp at h
+          | ok as =>
+            simp only [Prod.mk.injEq, Except.ok.injEq] at h
+            obtain ⟨_, rfl⟩ := h
+            have h₁ := hitem s a s₁ hf
+            have h₂ := ih hc
+            rw [Nat.add_mul]
+            omega
+
+/-- **Work bounded by the bytes given.** After the count, with `b` bytes left and each item
+taking at least `k ≥ 1` bytes: a read that succeeds has a count of at most `b / k`, and a read
+that fails has made at most `b / k` calls of `func` that succeeded before the one that failed.
+So `func` is called at most `b / k + 1` times, whatever the count says. -/
+theorem calls_le_div {w : Nat} {func : Step σ ε α} {k : Nat} (hk : 1 ≤ k)
+    (hitem : ∀ s a s', func s = (.ok a, s') → (bytes s').length + k ≤ (bytes s).length)
+    (count : Fin (2^w)) (s : σ) :
+    (∀ items s', Array.Model.read count func s = (.ok items, s') →
+        count.val ≤ (bytes s).length / k) ∧
+      (∀ e s', Array.Model.read count func s = (.error e, s') →
+        ∃ j, j ≤ (bytes s).length / k ∧ j < count.val ∧ ∃ items sj,
+          Array.Model.countDown func j s = (.ok items, sj) ∧ func sj = (.error e, s')) := by
+  constructor
+  · intro items s' h
+    rw [Array.Model.read, Array.Model.readCollected,
+      Array.Model.readCollectedMut_eq_countDown] at h
+    cases hc : Array.Model.countDown func count.val s with
+    | mk y s₂ =>
+      rw [hc] at h
+      cases y with
+      | error e => simp at h
+      | ok as =>
+        have := length_add_mul_le_of_countDown_eq_ok hitem hc
+        exact (Nat.le_div_iff_mul_le (by omega)).mpr (by omega)
+  · intro e s' h
+    obtain ⟨j, hj, items, sj, hc, hf⟩ := Array.Model.read_eq_error h
+    have := length_add_mul_le_of_countDown_eq_ok hitem hc
+    exact ⟨j, (Nat.le_div_iff_mul_le (by omega)).mpr (by omega), hj, items, sj, hc, hf⟩
+
+/-- **`read` calls the item reader at most `b / k + 1` times**, with `b` bytes left once the
+count is read and items of at least `k ≥ 1` bytes: `calls_le_div`, for `read` itself. -/
+theorem read_calls_le_div {w : Nat} {func : Step σ ε α} {k : Nat} (hk : 1 ≤ k)
+    (hitem : ∀ s a s', func s = (.ok a, s') → (bytes s').length + k ≤ (bytes s).length)
+    {s s₁ : σ} {count : Fin (2^w)}
+    (hc : Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s
+      = (.ok count, s₁)) :
+    (∀ items s', read w readExact invalidInput func s = (.ok items, s') →
+        count.val ≤ (bytes s₁).length / k) ∧
+      (∀ e s', read w readExact invalidInput func s = (.error e, s') →
+        ∃ j, j ≤ (bytes s₁).length / k ∧ j < count.val ∧ ∃ items sj,
+          Array.Model.countDown func j s₁ = (.ok items, sj) ∧ func sj = (.error e, s')) := by
+  have hread : read w readExact invalidInput func s = Array.Model.read count func s₁ := by
+    rw [read_eq_andThen]
+    simp [andThen, hc]
+  rw [hread]
+  exact calls_le_div hk hitem count s₁
+
+end Readers
+
 end Zcash.Encoding.Vector.Model
