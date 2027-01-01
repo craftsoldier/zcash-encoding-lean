@@ -1196,4 +1196,57 @@ theorem writeBytes_eq_error {w : Nat} {bytes : List UInt8} {hlen : bytes.length 
 
 end Writers
 
+/-! ## The size functions -/
+
+/-- `CompactSize::serialized_size`, `src/lib.rs:157-164`, for a `usize` of `w` bits. It has no
+limit: it gives a size for a count that `CompactSize::write` refuses. -/
+def Count.serializedSize {w : Nat} (size : Fin (2^w)) : Nat :=
+  if size.val < 253 then 1
+  else if size.val ≤ 0xFFFF then 3
+  else if size.val ≤ 0xFFFFFFFF then 5
+  else 9
+
+/-- `Vector::serialized_size_of_u8_vec`, `src/lib.rs:275-278`. The Rust adds in `usize`; the sum
+here is a natural number, and is the Rust's only when it is below `2^w`. -/
+def serializedSizeOfU8Vec {w : Nat} (bytes : List UInt8) (hlen : bytes.length < 2^w) : Nat :=
+  Count.serializedSize (⟨bytes.length, hlen⟩ : Fin (2^w)) + bytes.length
+
+/-- **`serialized_size` is the length of `encode`**, for a `usize` of at most 64 bits, on every
+count, within the limit or above it. -/
+theorem Count.serializedSize_eq_length_encode {w : Nat} (hw : w ≤ 64) (size : Fin (2^w)) :
+    Count.serializedSize size = (CompactSize.encode ⟨size.val,
+      Nat.lt_of_lt_of_le size.isLt (Nat.pow_le_pow_right (by decide) hw)⟩).length := by
+  unfold Count.serializedSize CompactSize.encode
+  by_cases h₁ : size.val < 253
+  · have : size.val ≤ 252 := by omega
+    simp [h₁, this]
+  · have n₁ : ¬ size.val ≤ 252 := by omega
+    by_cases h₂ : size.val ≤ 0xFFFF
+    · simp [h₁, n₁, h₂]
+    · by_cases h₃ : size.val ≤ 0xFFFFFFFF
+      · simp [h₁, n₁, h₂, h₃]
+      · simp [h₁, n₁, h₂, h₃]
+
+/-- **`serialized_size_of_u8_vec` is the length of what `encodeBytes?` gives**, for a `usize` of
+26 to 64 bits and a list that `encodeBytes?` accepts, and the sum fits the `usize`, so it is
+the Rust's. `write_bytes` writes those bytes on a writer that appends
+(`writeBytes_eq_encodeBytes?`). For a list above the limit the size is still a number, and
+nothing is written. -/
+theorem serializedSizeOfU8Vec_eq_length {w : Nat} (hw26 : 26 ≤ w) (hw : w ≤ 64)
+    {bytes enc : List UInt8} (hlen : bytes.length < 2^w) (h : encodeBytes? bytes = some enc) :
+    serializedSizeOfU8Vec bytes hlen = enc.length ∧ serializedSizeOfU8Vec bytes hlen < 2^w := by
+  obtain ⟨hle, hl⟩ := length_of_encodeBytes?_eq_some h
+  refine ⟨by rw [hl, serializedSizeOfU8Vec, Count.serializedSize_eq_length_encode hw], ?_⟩
+  have hpow : 2^26 ≤ 2^w := Nat.pow_le_pow_right (by decide) hw26
+  have hsize : Count.serializedSize (⟨bytes.length, hlen⟩ : Fin (2^w)) ≤ 9 := by
+    unfold Count.serializedSize
+    split
+    · decide
+    · split
+      · decide
+      · split <;> decide
+  simp only [CompactSize.MAX_COMPACT_SIZE] at hle
+  simp only [serializedSizeOfU8Vec]
+  omega
+
 end Zcash.Encoding.Vector.Model
