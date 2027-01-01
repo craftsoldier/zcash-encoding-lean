@@ -665,4 +665,265 @@ theorem read_calls_le_div {w : Nat} {func : Step σ ε α} {k : Nat} (hk : 1 ≤
 
 end Readers
 
+/-! ## `read_bytes` -/
+
+/-- `BYTE_VECTOR_READ_CHUNK_LEN`, `src/lib.rs:35`. -/
+def BYTE_VECTOR_READ_CHUNK_LEN : Nat := 4096
+
+/-- The loop of `Vector::read_bytes`, `src/lib.rs:194-199`: while fewer than `count` bytes are
+held, asks `read_exact` for the bytes still missing, or for `BYTE_VECTOR_READ_CHUNK_LEN` of them
+if more are missing, and adds them to `bytes`. The buffer the Rust reads into, and how it
+grows, are not in the transcription. -/
+def readChunks {σ ε : Type} (readExact : ReadExact σ ε) (count : Nat) (bytes : List UInt8) :
+    Step σ ε (List UInt8) := fun s =>
+  if _h : bytes.length < count then
+    match readExact (min (count - bytes.length) BYTE_VECTOR_READ_CHUNK_LEN) s with
+    | (.ok chunk, s') => readChunks readExact count (bytes ++ chunk.toList) s'
+    | (.error e, s') => (.error e, s')
+  else (.ok bytes, s)
+termination_by count - bytes.length
+decreasing_by
+  have hlen : chunk.toList.length = min (count - bytes.length) BYTE_VECTOR_READ_CHUNK_LEN := by
+    simp
+  rw [List.length_append, hlen]
+  simp only [BYTE_VECTOR_READ_CHUNK_LEN]
+  omega
+
+/-- `Vector::read_bytes`, `src/lib.rs:191-201`: the count as a `usize` of `w` bits, then the
+loop, starting with no bytes. -/
+def readBytes {σ ε : Type} (w : Nat) (readExact : ReadExact σ ε) (invalidInput : ε) :
+    Step σ ε (List UInt8) :=
+  andThen (Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w)) fun count =>
+    readChunks readExact count.val []
+
+section ReadBytes
+variable {σ ε : Type} {bytes : σ → List UInt8} {readExact : ReadExact σ ε} {invalidInput : ε}
+
+/-- One request that can be met: the reader gives the next `c` bytes and leaves the rest. -/
+private theorem readExact_of_le (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k))
+    (c : Nat) (s : σ) (h : c ≤ (bytes s).length) :
+    ∃ chunk s₁, readExact c s = (.ok chunk, s₁) ∧ chunk.toList = (bytes s).take c ∧
+      bytes s₁ = (bytes s).drop c := by
+  obtain ⟨s₁, hr, hb⟩ := (hread c).ok s ⟨((bytes s).take c).toArray, by simp; omega⟩
+    ((bytes s).drop c) (by simp [Array.decodeBytes?, h])
+  exact ⟨_, s₁, hr, rfl, hb⟩
+
+/-- One request that cannot be met: the reader fails. -/
+private theorem readExact_of_not_le
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k))
+    (c : Nat) (s : σ) (h : ¬ c ≤ (bytes s).length) : ∃ e s₁, readExact c s = (.error e, s₁) :=
+  (hread c).error s (by simp [Array.decodeBytes?, h])
+
+/-- The loop, when `d` bytes are still missing: with at least `d` bytes left it adds the next
+`d` and leaves the rest; with fewer it fails. -/
+private theorem readChunks_of_missing
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k)) (count : Nat) :
+    ∀ (d : Nat) (acc : List UInt8) (s : σ), count - acc.length = d →
+      (d ≤ (bytes s).length → ∃ s', readChunks readExact count acc s =
+          (.ok (acc ++ (bytes s).take d), s') ∧ bytes s' = (bytes s).drop d) ∧
+      (¬ d ≤ (bytes s).length → ∃ e s', readChunks readExact count acc s = (.error e, s')) := by
+  intro d
+  induction d using Nat.strongRecOn with
+  | ind d ih =>
+    intro acc s hd
+    rw [readChunks]
+    by_cases hlt : acc.length < count
+    · -- Bytes are missing: one chunk is asked for, of at least one byte and at most `d`.
+      simp only [hlt, ↓reduceDIte]
+      have hc1 : 1 ≤ min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN := by
+        simp only [BYTE_VECTOR_READ_CHUNK_LEN]; omega
+      have hcd : min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN ≤ d := by omega
+      by_cases hfit : min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN ≤ (bytes s).length
+      · -- The chunk is read; the loop goes on with the rest missing.
+        obtain ⟨chunk, s₁, hr, hch, hb⟩ := readExact_of_le hread _ s hfit
+        simp only [hr, hch]
+        have hrec := ih (d - min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN) (by omega)
+          (acc ++ (bytes s).take (min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN)) s₁
+          (by simp only [List.length_append, List.length_take]; omega)
+        rw [hb] at hrec
+        simp only [List.length_drop] at hrec
+        constructor
+        · intro hle
+          obtain ⟨s', h, hb'⟩ := hrec.1 (Nat.sub_le_sub_right hle _)
+          refine ⟨s', ?_, ?_⟩
+          · rw [h, List.append_assoc, ← List.take_add, Nat.add_sub_cancel' hcd]
+          · rw [hb', List.drop_drop]
+            rw [Nat.add_sub_cancel' hcd]
+        · intro hle
+          refine hrec.2 fun hx => hle ?_
+          have := Nat.add_le_add_right hx (min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN)
+          rwa [Nat.sub_add_cancel hcd, Nat.sub_add_cancel hfit] at this
+      · -- The chunk cannot be read: the loop fails with the reader's error.
+        obtain ⟨e, s₁, hr⟩ := readExact_of_not_le hread _ s hfit
+        simp only [hr]
+        exact ⟨fun hle => absurd (Nat.le_trans hcd hle) hfit, fun _ => ⟨e, s₁, rfl⟩⟩
+    · -- Nothing is missing: the bytes held are the answer.
+      have hd0 : d = 0 := by omega
+      subst hd0
+      simp only [hlt, ↓reduceDIte]
+      exact ⟨fun _ => ⟨s, by simp, by simp⟩, fun h => absurd (Nat.zero_le _) h⟩
+
+/-- **`read_bytes` is `decodeBytes?`.** For a `usize` of at least 26 bits, `readBytes` gives
+`list` and leaves the bytes `rest` exactly when `decodeBytes?` gives them, provided the reader
+reads `k` bytes as `Array.decodeBytes?` does. -/
+theorem readBytes_eq_ok_iff {w : Nat} (hw : 26 ≤ w)
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k)) (s : σ)
+    (list rest : List UInt8) :
+    (∃ s', readBytes w readExact invalidInput s = (.ok list, s') ∧ bytes s' = rest) ↔
+      decodeBytes? (bytes s) = some (list, rest) := by
+  have hcount := Count.readT_readsAs (invalidInput := invalidInput) w hread
+  unfold readBytes andThen decodeBytes?
+  cases ha : CompactSize.decodeBoundedAs? w (bytes s) with
+  | none =>
+    obtain ⟨e, s₁, hc⟩ := hcount.error s ha
+    rw [(CompactSize.decodeBoundedAs?_eq_none_iff hw).mp ha]
+    simp [hc]
+  | some p =>
+    obtain ⟨n, r⟩ := p
+    obtain ⟨s₁, hc, hb⟩ := hcount.ok s n r ha
+    have hbounded := decodeBounded?_of_decodeBoundedAs? ha
+    obtain ⟨⟨mv, hmv⟩, hm, hmn⟩ := hbounded
+    simp only at hmn
+    subst hmn
+    have hloop := readChunks_of_missing hread n.val n.val [] s₁ (by simp)
+    rw [hb] at hloop
+    simp only [hc, hm]
+    by_cases hfit : n.val ≤ r.length
+    · obtain ⟨s', h, hb'⟩ := hloop.1 hfit
+      simp only [h, hfit, ↓reduceIte, List.nil_append, Prod.mk.injEq, Except.ok.injEq,
+        Option.some.injEq]
+      constructor
+      · rintro ⟨s'', ⟨rfl, rfl⟩, rfl⟩
+        exact ⟨rfl, hb'.symm⟩
+      · rintro ⟨rfl, rfl⟩
+        exact ⟨s', ⟨rfl, rfl⟩, hb'⟩
+    · obtain ⟨e, s', h⟩ := hloop.2 hfit
+      simp [h, hfit]
+
+/-- `readBytes` reads one list of bytes as `decodeBytes?` does, for a `usize` of at least 26
+bits and a reader that holds its bytes. So it can be the item reader of `read`: a list of
+lists of bytes. -/
+theorem readBytes_readsAs {w : Nat} (hw : 26 ≤ w)
+    (hread : ∀ k, ReadsAs bytes (readExact k) (Array.decodeBytes? k)) :
+    ReadsAs bytes (readBytes w readExact invalidInput) decodeBytes? where
+  ok := fun s list rest h => (readBytes_eq_ok_iff hw hread s list rest).mpr h
+  error := by
+    intro s h
+    cases hr : readBytes w readExact invalidInput s with
+    | mk y s' =>
+      cases y with
+      | error e => exact ⟨e, s', rfl⟩
+      | ok list =>
+        have hok := (readBytes_eq_ok_iff hw hread s list (bytes s')).mp ⟨s', hr, rfl⟩
+        rw [h] at hok
+        cases hok
+
+/-- `readBytes` from a byte slice, with either library. -/
+theorem readBytes_sliceReader_eq_ok_iff {w : Nat} (hw : 26 ≤ w) (io : Io) (unexpectedEof : ε)
+    (bs list rest : List UInt8) :
+    readBytes w (sliceReader io unexpectedEof) invalidInput bs = (.ok list, rest) ↔
+      decodeBytes? bs = some (list, rest) := by
+  have := readBytes_eq_ok_iff (invalidInput := invalidInput) hw
+    (sliceReader_readsAs io unexpectedEof) bs list rest
+  simpa using this
+
+/-- **A failed `read_bytes`.** Either reading the count failed, or the count was read and the
+loop failed: `readBytes` returns that error and the state it left. Nothing is assumed about
+the reader. -/
+theorem readBytes_eq_error {w : Nat} {s s' : σ} {e : ε}
+    (h : readBytes w readExact invalidInput s = (.error e, s')) :
+    Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s = (.error e, s') ∨
+      ∃ count s₁,
+        Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s
+          = (.ok count, s₁) ∧
+        readChunks readExact count.val [] s₁ = (.error e, s') := by
+  unfold readBytes andThen at h
+  cases hc : Count.readT readExact invalidInput (CompactSize.Model.tryFromUnsigned w) s with
+  | mk y s₁ =>
+    rw [hc] at h
+    cases y with
+    | error e₁ => exact .inl (by simpa using h)
+    | ok count => exact .inr ⟨count, s₁, rfl, by simpa using h⟩
+
+/-- The loop asks for at most 4096 bytes at a time: two readers that answer alike every request
+of at most 4096 bytes give the same result. -/
+private theorem readChunks_congr {r₁ r₂ : ReadExact σ ε}
+    (h : ∀ k, k ≤ 4096 → r₁ k = r₂ k) (count : Nat) :
+    ∀ (d : Nat) (acc : List UInt8) (s : σ), count - acc.length = d →
+      readChunks r₁ count acc s = readChunks r₂ count acc s := by
+  intro d
+  induction d using Nat.strongRecOn with
+  | ind d ih =>
+    intro acc s hd
+    rw [readChunks]
+    conv => rhs; rw [readChunks]
+    by_cases hlt : acc.length < count
+    · simp only [hlt, ↓reduceDIte]
+      have hk : min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN ≤ 4096 :=
+        Nat.min_le_right _ _
+      rw [h _ hk]
+      cases hr : r₂ (min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN) s with
+      | mk y s₁ =>
+        cases y with
+        | error e => rfl
+        | ok chunk =>
+          have hlen : chunk.toList.length =
+              min (count - acc.length) BYTE_VECTOR_READ_CHUNK_LEN := by simp
+          exact ih (count - (acc ++ chunk.toList).length)
+            (by rw [List.length_append, hlen]; simp only [BYTE_VECTOR_READ_CHUNK_LEN]; omega)
+            _ _ rfl
+    · simp only [hlt, ↓reduceDIte]
+
+/-- **No request above 4096 bytes.** `readBytes` never asks its reader for more than 4096 bytes
+at once: two readers that answer alike every request of at most 4096 bytes give the same
+result, whatever they do with a larger request. -/
+theorem readBytes_congr (w : Nat) {r₁ r₂ : ReadExact σ ε}
+    (h : ∀ k, k ≤ 4096 → r₁ k = r₂ k) :
+    readBytes w r₁ invalidInput = readBytes w r₂ invalidInput := by
+  have h1 := h 1 (by decide)
+  have h2 := h 2 (by decide)
+  have h4 := h 4 (by decide)
+  have h8 := h 8 (by decide)
+  funext s
+  simp only [readBytes, andThen, Count.readT, Count.read, Count.readUnbounded, h1, h2, h4, h8]
+  cases r₂ 1 s with
+  | mk y s₁ =>
+    cases y with
+    | error e => rfl
+    | ok flagBytes =>
+      simp only
+      split <;> rename_i y s₂ hy
+      · exact readChunks_congr h _ _ _ _ rfl
+      · rfl
+
+/-- **A count with too little behind it costs one request of 4096 bytes**, for a count of at
+least 4096, whatever the count: when a request of 4096 bytes fails, the loop returns its error
+and the state it left, having asked for nothing else. -/
+theorem readChunks_eq_error_of_le {count : Nat} (hcount : 4096 ≤ count) {s s' : σ} {e : ε}
+    (h : readExact 4096 s = (.error e, s')) :
+    readChunks readExact count [] s = (.error e, s') := by
+  have hk : min (count - ([] : List UInt8).length) BYTE_VECTOR_READ_CHUNK_LEN = 4096 := by
+    simp only [List.length_nil, BYTE_VECTOR_READ_CHUNK_LEN]; omega
+  -- The request made is the one that `h` is about.
+  have hok : ∀ k, k = 4096 → ∀ (chunk : Vector UInt8 k) s₁, readExact k s ≠ (.ok chunk, s₁) := by
+    rintro k rfl chunk s₁ hc
+    rw [h] at hc
+    cases hc
+  have herr : ∀ k, k = 4096 → ∀ e₁ s₁, readExact k s = (.error e₁, s₁) →
+      (Except.error e₁, s₁) = ((.error e, s') : Except ε (List UInt8) × σ) := by
+    rintro k rfl e₁ s₁ hc
+    rw [h] at hc
+    cases hc
+    rfl
+  rw [readChunks]
+  have hlt : ([] : List UInt8).length < count := by simp only [List.length_nil]; omega
+  simp only [hlt, ↓reduceDIte]
+  split
+  · rename_i chunk s₁ hc
+    exact absurd hc (hok _ hk chunk s₁)
+  · rename_i e₁ s₁ hc
+    exact herr _ hk e₁ s₁ hc
+
+end ReadBytes
+
 end Zcash.Encoding.Vector.Model
