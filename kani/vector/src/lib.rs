@@ -17,10 +17,14 @@
 //!    `writeBytes_eq_error`.
 //! 4. The sizes: `Count.serializedSize_eq_length_encode` and `serializedSizeOfU8Vec_eq_length`.
 //!
-//! To review: `encode`, the checks, and the table. A line of the table that says `covers` gives
-//! the number of cases Kani must show the check to reach; the check's comment says which.
+//! To review: `encode`, the checks, and the first table. In the second table each control is a
+//! check on a function that is the crate's with one thing wrong, and names the claim it must
+//! fail on. No two claims share their words, and each is named by a control run on the check
+//! function that makes it, which `run.sh` checks.
+//! A line of the first table that says `covers` gives the number of cases Kani must show the
+//! check to reach; the check's comment says which.
 //!
-//! Not checked here, and why, is at the table.
+//! Not checked here, and why, is at the first table.
 #![cfg(kani)]
 
 use core::cell::Cell;
@@ -53,8 +57,8 @@ fn encode(n: u64) -> ([u8; 9], usize) {
     }
 }
 
-// The functions under check. Each is reached through a trait, so that a check can be run on
-// another function in its place. Items are single bytes throughout.
+// The functions under check. Each trait is one of them, or in the controls a function that is
+// wrong in one way. Items are single bytes throughout.
 
 /// One of the three readers.
 trait Reader {
@@ -740,4 +744,392 @@ checks! {
     serialized_size_of_no_bytes               = (unwind 2)  size_of_bytes::<Crate, 0>;
     serialized_size_of_252_bytes              = (unwind 2)  size_of_bytes::<Crate, 252>;
     serialized_size_of_253_bytes              = (unwind 2)  size_of_bytes::<Crate, 253>;
+}
+
+// The controls. `Wrong<M>` is each function written again from the crate's parts, with the one
+// thing wrong that `M` names. No control is part of what is claimed of the crate.
+
+/// A function that is the crate's with one thing wrong.
+struct Wrong<const M: u8>;
+
+/// A count in a longer form than it needs is accepted.
+type LongFormAccepted = Wrong<0>;
+/// The limit is `0x02000001`.
+type LimitOneHigher = Wrong<1>;
+/// A refused count is read as zero.
+type RefusedCountAsZero = Wrong<2>;
+/// One more than the count or the length is used.
+type OneMore = Wrong<3>;
+/// One fewer than the count is used.
+type OneFewer = Wrong<4>;
+/// A byte is taken between the count and the items.
+type ByteSkipped = Wrong<5>;
+/// A failure of an item, or of a read, is turned into success.
+type ErrorSwallowed = Wrong<6>;
+/// The item reader is called once more after it fails.
+type CalledAgain = Wrong<7>;
+/// The items, the bytes or the tail are in reverse order.
+type Reversed = Wrong<8>;
+/// A byte is taken after the last item.
+type ByteTakenAfter = Wrong<9>;
+/// The function fails after doing everything.
+type FailsAfter = Wrong<10>;
+/// The last byte read is dropped.
+type LastByteDropped = Wrong<11>;
+/// `read_bytes` asks for up to 8192 bytes at once.
+type ChunkOf8192 = Wrong<12>;
+/// The count is written without the limit.
+type NoLimit = Wrong<13>;
+/// A byte is written before a length above the limit is refused.
+type WritesBeforeRefusing = Wrong<14>;
+/// A failure to write the count is ignored.
+type CountErrorIgnored = Wrong<15>;
+/// The first item is not written.
+type FirstItemSkipped = Wrong<16>;
+/// The first item is written twice.
+type FirstItemTwice = Wrong<17>;
+/// The count is left out.
+type CountLeftOut = Wrong<18>;
+/// The items after one that failed are still written.
+type GoesOn = Wrong<19>;
+/// `write_nonempty` writes the length of the tail as the count.
+type TailLength = Wrong<20>;
+/// The items are written after a refused count, and then the write is refused.
+type ItemsThenRefuses = Wrong<21>;
+/// `write_nonempty` writes the head last.
+type HeadLast = Wrong<22>;
+/// `write_bytes` calls `write` once, which may take a part.
+type SingleWrite = Wrong<23>;
+/// `serialized_size` gives 253 one byte.
+type Size253One = Wrong<24>;
+/// `serialized_size_of_u8_vec` leaves out the length.
+type LengthLeftOut = Wrong<25>;
+/// `write_bytes` ignores a failure to write the bytes.
+type BytesErrorIgnored = Wrong<26>;
+/// A failure to write the count is turned into success.
+type CountErrorAsSuccess = Wrong<27>;
+/// The limit is `0x01FFFFFF`.
+type LimitOneLower = Wrong<28>;
+
+/// Reads a count as ZIP 204 has it, apart from the crate: `long_form` accepts a count in a
+/// longer form than it needs, and `limit` is the largest count accepted.
+fn read_count<R: Read>(reader: &mut R, long_form: bool, limit: u64) -> io::Result<usize> {
+    let mut first = [0u8; 1];
+    reader.read_exact(&mut first)?;
+    let (n, least) = match first[0] {
+        253 => {
+            let mut b = [0u8; 2];
+            reader.read_exact(&mut b)?;
+            (u16::from_le_bytes(b) as u64, 253)
+        }
+        254 => {
+            let mut b = [0u8; 4];
+            reader.read_exact(&mut b)?;
+            (u32::from_le_bytes(b) as u64, 0x10000)
+        }
+        255 => {
+            let mut b = [0u8; 8];
+            reader.read_exact(&mut b)?;
+            (u64::from_le_bytes(b), 0x1_0000_0000)
+        }
+        b => (b as u64, 0),
+    };
+    if (n < least && !long_form) || n > limit {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    Ok(n as usize)
+}
+
+/// The count as `Wrong<M>` reads it.
+fn wrong_count<const M: u8, R: Read>(reader: &mut R) -> io::Result<usize> {
+    let limit = match M {
+        1 => LIMIT + 1,
+        28 => LIMIT - 1,
+        _ => LIMIT,
+    };
+    match read_count(reader, M == 0, limit) {
+        Err(_) if M == 2 => Ok(0),
+        r => r,
+    }
+}
+
+impl<const M: u8> Reader for Wrong<M> {
+    fn read<R: Read, F: Fn(&mut R) -> io::Result<u8>>(mut reader: R, func: F) -> io::Result<Vec<u8>> {
+        let read = wrong_count::<M, R>(&mut reader)?;
+        let count = match M {
+            3 => read + 1,
+            4 => read.saturating_sub(1),
+            _ => read,
+        };
+        if M == 5 {
+            let _ = reader.read(&mut [0u8; 1]);
+        }
+        let mut items = Vec::new();
+        let mut i = 0;
+        while i < count {
+            match func(&mut reader) {
+                Ok(item) => items.push(item),
+                Err(_) if M == 6 => return Ok(items),
+                Err(e) => {
+                    if M == 7 {
+                        let _ = func(&mut reader);
+                    }
+                    return Err(e);
+                }
+            }
+            i += 1;
+        }
+        if M == 8 {
+            items.reverse();
+        }
+        if M == 9 {
+            let _ = reader.read(&mut [0u8; 1]);
+        }
+        if M == 10 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(items)
+    }
+}
+
+impl<const M: u8> BytesReader for Wrong<M> {
+    fn read_bytes<R: Read>(mut reader: R) -> io::Result<Vec<u8>> {
+        let count = wrong_count::<M, R>(&mut reader)?;
+        let chunk = if M == 12 { 8192 } else { 4096 };
+        let mut bytes = Vec::new();
+        while bytes.len() < count {
+            let filled = bytes.len();
+            let len = if count - filled < chunk { count - filled } else { chunk };
+            bytes.resize(filled + len, 0);
+            match reader.read_exact(&mut bytes[filled..]) {
+                Ok(()) => {}
+                Err(_) if M == 6 => return Ok(bytes),
+                Err(e) => return Err(e),
+            }
+        }
+        if M == 11 {
+            bytes.pop();
+        }
+        if M == 8 {
+            bytes.reverse();
+        }
+        if M == 9 {
+            let _ = reader.read(&mut [0u8; 1]);
+        }
+        if M == 10 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(bytes)
+    }
+}
+
+/// A count and then items, as `Wrong<M>` writes them: `reported` is the length to write as the
+/// count, and `items` what to write after it.
+fn wrong_write<'a, const M: u8, W: Write, I: Iterator<Item = &'a u8>, F: Fn(&mut W, &'a u8) -> io::Result<()>>(
+    mut writer: W,
+    reported: usize,
+    mut items: I,
+    func: F,
+) -> io::Result<()> {
+    let length = if M == 3 { reported.wrapping_add(1) } else { reported };
+    if M == 14 && length as u64 > LIMIT {
+        let _ = writer.write(&[0]);
+    }
+    let counted = if M == 18 {
+        Ok(())
+    } else if M == 13 {
+        CompactSize::write_unbounded(&mut writer, length as u64)
+    } else {
+        CompactSize::write(&mut writer, length)
+    };
+    if let Err(e) = counted {
+        if M == 27 {
+            return Ok(());
+        }
+        if M == 21 {
+            for item in items.by_ref() {
+                let _ = func(&mut writer, item);
+            }
+        }
+        if M != 15 {
+            return Err(e);
+        }
+    }
+    if M == 16 {
+        items.next();
+    }
+    let mut again = M == 17;
+    let mut first_error = Ok(());
+    for item in items {
+        let mut written = func(&mut writer, item);
+        if again && written.is_ok() {
+            written = func(&mut writer, item);
+        }
+        again = false;
+        if let Err(e) = written {
+            if M == 6 {
+                return Ok(());
+            }
+            if M != 19 {
+                return Err(e);
+            }
+            if first_error.is_ok() {
+                first_error = Err(e);
+            }
+        }
+    }
+    first_error?;
+    if M == 10 {
+        return Err(io::Error::from(io::ErrorKind::Other));
+    }
+    Ok(())
+}
+
+impl<const M: u8> SizedWriter for Wrong<M> {
+    fn write_sized<'a, W: Write, I: Iterator<Item = &'a u8> + ExactSizeIterator, F: Fn(&mut W, &'a u8) -> io::Result<()>>(
+        writer: W,
+        items: I,
+        func: F,
+    ) -> io::Result<()> {
+        let reported = items.len();
+        if M == 8 {
+            let all: Vec<&'a u8> = items.collect();
+            wrong_write::<M, _, _, _>(writer, reported, all.into_iter().rev(), func)
+        } else {
+            wrong_write::<M, _, _, _>(writer, reported, items, func)
+        }
+    }
+}
+
+impl<const M: u8> SliceWriter for Wrong<M> {
+    fn write<W: Write, F: Fn(&mut W, &u8) -> io::Result<()>>(writer: W, items: &[u8], func: F) -> io::Result<()> {
+        if M == 8 {
+            wrong_write::<M, _, _, _>(writer, items.len(), items.iter().rev(), func)
+        } else {
+            wrong_write::<M, _, _, _>(writer, items.len(), items.iter(), func)
+        }
+    }
+}
+
+impl<const M: u8> NonEmptyWriter for Wrong<M> {
+    fn write_nonempty<W: Write, F: Fn(&mut W, &u8) -> io::Result<()>>(
+        writer: W,
+        list: &NonEmpty<u8>,
+        func: F,
+    ) -> io::Result<()> {
+        let head = core::iter::once(&list.head);
+        let all = 1 + list.tail.len();
+        match M {
+            20 => wrong_write::<M, _, _, _>(writer, list.tail.len(), head.chain(list.tail.iter()), func),
+            22 => wrong_write::<M, _, _, _>(writer, all, list.tail.iter().chain(head), func),
+            8 => wrong_write::<M, _, _, _>(writer, all, head.chain(list.tail.iter().rev()), func),
+            _ => wrong_write::<M, _, _, _>(writer, all, head.chain(list.tail.iter()), func),
+        }
+    }
+}
+
+impl<const M: u8> BytesWriter for Wrong<M> {
+    fn write_bytes<W: Write>(mut writer: W, bytes: &[u8]) -> io::Result<()> {
+        let length = if M == 3 { bytes.len().wrapping_add(1) } else { bytes.len() };
+        if let Err(e) = CompactSize::write(&mut writer, length) {
+            if M != 15 {
+                return Err(e);
+            }
+        }
+        if M == 26 {
+            let _ = writer.write_all(bytes);
+        } else if M == 23 {
+            writer.write(bytes)?;
+        } else if M == 8 {
+            let mut i = bytes.len();
+            while i > 0 {
+                i -= 1;
+                writer.write_all(&bytes[i..i + 1])?;
+            }
+        } else {
+            writer.write_all(bytes)?;
+        }
+        if M == 10 {
+            return Err(io::Error::from(io::ErrorKind::Other));
+        }
+        Ok(())
+    }
+}
+
+impl<const M: u8> Sizes for Wrong<M> {
+    fn of_count(n: usize) -> usize {
+        if M == 24 && n == 253 {
+            return 1;
+        }
+        encode(n as u64).1
+    }
+    fn of_bytes(bytes: &[u8]) -> usize {
+        let count = encode(bytes.len() as u64).1;
+        if M == 25 {
+            return count;
+        }
+        count + bytes.len()
+    }
+}
+
+checks! {
+    control_refused_count_read_as_zero   = (unwind 5, fails "a long-form count or one above the limit is refused")   reads_count::<RefusedCountAsZero, 3, 2, 5>;
+    control_limit_one_higher             = (unwind 5, fails "no item is read after a refused count")                 reads_count::<LimitOneHigher, 5, 2, 7>;
+    control_read_fails_after_reading     = (unwind 5, fails "a count and that many items is read")                   reads_count::<FailsAfter, 1, 2, 3>;
+    control_one_item_fewer               = (unwind 5, fails "exactly count items are given")                         reads_count::<OneFewer, 1, 2, 3>;
+    control_items_reversed               = (unwind 5, fails "item i is byte i after the count")                      reads_count::<Reversed, 1, 2, 3>;
+    control_byte_taken_after_the_items   = (unwind 5, fails "the bytes after the items are left")                    reads_count::<ByteTakenAfter, 1, 2, 3>;
+    control_item_error_swallowed         = (unwind 5, fails "a count larger than the bytes left is refused")         reads_count::<ErrorSwallowed, 1, 2, 3>;
+    control_byte_skipped_after_the_count = (unwind 5, fails "one call for each byte left, and the call that fails")  reads_count::<ByteSkipped, 3, 2, 5>;
+    control_long_form_count_accepted     = (unwind 5, fails "no call is made after a refused count")                 reads_with_any_item::<LongFormAccepted, 3, 2, 5>;
+    control_one_call_more                = (unwind 5, fails "at most count calls are made")                          reads_with_any_item::<OneMore, 1, 2, 3>;
+    control_called_again_after_an_error  = (unwind 6, fails "at most one call for each byte left, and one that fails") reads_with_any_item::<CalledAgain, 1, 2, 3>;
+    control_bytes_fail_after_reading     = (unwind 5, fails "a count and that many bytes is read")                   reads_bytes::<FailsAfter, 2, 1, 2, 3>;
+    control_last_byte_dropped            = (unwind 5, fails "exactly count bytes are given")                         reads_bytes::<LastByteDropped, 2, 1, 2, 3>;
+    control_bytes_reversed               = (unwind 5, fails "byte j is byte j after the count")                      reads_bytes::<Reversed, 2, 1, 2, 3>;
+    control_byte_taken_after_the_bytes   = (unwind 5, fails "the bytes after the bytes read are left")               reads_bytes::<ByteTakenAfter, 0, 1, 2, 3>;
+    control_short_read_swallowed         = (unwind 6, fails "a count larger than the bytes left fails")              reads_bytes::<ErrorSwallowed, 3, 1, 2, 3>;
+    control_bytes_count_read_as_zero     = (unwind 5, fails "the count of bytes is refused")                         refuses_bytes_count::<RefusedCountAsZero, true>;
+    control_bytes_limit_one_higher       = (unwind 4100, fails "nothing is asked for after a refused count")         refuses_bytes_count::<LimitOneHigher, false>;
+    control_first_read_error_swallowed   = (unwind 5002, fails "the read fails with no bytes after the count")       first_request::<ErrorSwallowed, 5000>;
+    control_chunk_of_8192                = (unwind 5002, fails "the largest request is of 4096 bytes")               first_request::<ChunkOf8192, 5000>;
+    control_bytes_limit_one_lower        = (unwind 5, fails "the largest request is of 4096 bytes")                  first_request::<LimitOneLower, 0x0200_0000>;
+    control_length_written_without_limit = (unwind 5, fails "a reported length above the limit is refused")          writes_reported_length::<NoLimit, 5>;
+    control_byte_written_before_refusing = (unwind 5, fails "nothing is written when the length is refused")         writes_reported_length::<WritesBeforeRefusing, 5>;
+    control_items_after_a_refused_length = (unwind 5, fails "no item is written when the length is refused")         writes_reported_length::<ItemsThenRefuses, 5>;
+    control_write_sized_fails_after      = (unwind 5, fails "a reported length within the limit is written")         writes_reported_length::<FailsAfter, 1>;
+    control_first_item_skipped           = (unwind 5, fails "the count and the two items are written")               writes_reported_length::<FirstItemSkipped, 1>;
+    control_reported_length_plus_one     = (unwind 5, fails "the count written is the reported length's encoding")   writes_reported_length::<OneMore, 1>;
+    control_sized_items_reversed         = (unwind 5, fails "the two items follow the count")                        writes_reported_length::<Reversed, 1>;
+    control_goes_on_after_a_failed_item  = (unwind 5, fails "no item is written after one that failed")              stops_at_a_failed_item::<GoesOn, 2, 3>;
+    control_item_write_error_swallowed   = (unwind 5, fails "the write fails exactly when an item fails")            stops_at_a_failed_item::<ErrorSwallowed, 2, 3>;
+    control_slice_goes_on                = (unwind 5, fails "no item of the slice is written after one that failed") slice_stops_at_a_failed_item::<GoesOn, 2, 3>;
+    control_slice_item_error_swallowed   = (unwind 5, fails "the write of the slice fails exactly when an item fails") slice_stops_at_a_failed_item::<ErrorSwallowed, 2, 3>;
+    control_list_goes_on                 = (unwind 5, fails "no item of the list is written after one that failed")  list_stops_at_a_failed_item::<GoesOn, 1, 3>;
+    control_list_item_error_swallowed    = (unwind 5, fails "the write of the list fails exactly when an item fails") list_stops_at_a_failed_item::<ErrorSwallowed, 1, 3>;
+    control_write_fails_after            = (unwind 5, fails "the slice is written")                                  writes_a_slice::<FailsAfter, 2, 3>;
+    control_slice_count_left_out         = (unwind 5, fails "the count and the items of the slice fill the room")    writes_a_slice::<CountLeftOut, 2, 3>;
+    control_slice_count_plus_one         = (unwind 5, fails "the count written is the number of items")              writes_a_slice::<OneMore, 2, 3>;
+    control_slice_first_item_twice       = (unwind 5, fails "each item of the slice is written once")                writes_a_slice::<FirstItemTwice, 2, 3>;
+    control_slice_reversed               = (unwind 5, fails "item i of the slice follows the count")                 writes_a_slice::<Reversed, 2, 3>;
+    control_write_nonempty_fails_after   = (unwind 5, fails "the non-empty list is written")                         writes_a_nonempty_list::<FailsAfter, 2, 4>;
+    control_list_count_left_out          = (unwind 5, fails "the count, the head and the tail fill the room")        writes_a_nonempty_list::<CountLeftOut, 2, 4>;
+    control_count_is_the_tail            = (unwind 5, fails "the count written is the head and the tail")            writes_a_nonempty_list::<TailLength, 2, 4>;
+    control_head_written_last            = (unwind 5, fails "the head follows the count")                            writes_a_nonempty_list::<HeadLast, 2, 4>;
+    control_head_written_twice           = (unwind 5, fails "the head and each item of the tail are written once")   writes_a_nonempty_list::<FirstItemTwice, 2, 4>;
+    control_tail_reversed                = (unwind 5, fails "tail item i follows the head")                          writes_a_nonempty_list::<Reversed, 2, 4>;
+    control_write_bytes_fails_after      = (unwind 5, fails "the bytes are written")                                 writes_bytes::<FailsAfter, 2, 1, 3, true>;
+    control_single_call_of_write         = (unwind 5, fails "the count and the bytes fill the room")                 writes_bytes::<SingleWrite, 2, 1, 3, true>;
+    control_bytes_length_plus_one        = (unwind 5, fails "the count written is the length's encoding")            writes_bytes::<OneMore, 2, 1, 3, true>;
+    control_bytes_written_reversed       = (unwind 5, fails "byte j follows the count")                              writes_bytes::<Reversed, 2, 1, 3, true>;
+    control_sized_count_error_as_success = (unwind 5, fails "`write_sized` fails when the count cannot be written")  write_sized_with_no_room::<CountErrorAsSuccess, 2>;
+    control_sized_items_after_no_count   = (unwind 5, fails "`write_sized` writes no item after the count fails")    write_sized_with_no_room::<CountErrorIgnored, 2>;
+    control_slice_count_error_as_success = (unwind 5, fails "`write` fails when the count cannot be written")        write_with_no_room::<CountErrorAsSuccess, 2>;
+    control_slice_items_after_no_count   = (unwind 5, fails "`write` writes no item after the count fails")          write_with_no_room::<CountErrorIgnored, 2>;
+    control_list_count_error_as_success  = (unwind 5, fails "`write_nonempty` fails when the count cannot be written") write_nonempty_with_no_room::<CountErrorAsSuccess, 1>;
+    control_list_items_after_no_count    = (unwind 5, fails "`write_nonempty` writes no item after the count fails") write_nonempty_with_no_room::<CountErrorIgnored, 1>;
+    control_bytes_count_error_ignored    = (unwind 5, fails "`write_bytes` fails when the count cannot be written")  write_bytes_with_no_room::<CountErrorIgnored, 0>;
+    control_bytes_error_ignored          = (unwind 5, fails "`write_bytes` fails when the bytes cannot be written")  write_bytes_with_room_for_the_count::<BytesErrorIgnored, 2>;
+    control_253_given_one_byte           = (unwind 2, fails "the size of a count is the length of its encoding")     size_of_a_count::<Size253One, 0xFFFF_FFFF_FFFF_FFFF>;
+    control_length_left_out              = (unwind 2, fails "the size of bytes is the count's size and the length")  size_of_bytes::<LengthLeftOut, 253>;
 }
