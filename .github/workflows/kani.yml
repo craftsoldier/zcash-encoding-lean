@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        folder: [compactsize, array]
+        folder: [compactsize, array, vector]
         # The crate's two builds: without `std`, and with it.
         build: [no_std, std]
     steps:
